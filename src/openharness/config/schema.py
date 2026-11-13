@@ -43,6 +43,9 @@ class SlackConfig(BaseChannelConfig):
     bot_token: str = ""
     app_token: str = ""
     signing_secret: str = ""
+    # Emoji name used for the "processing" reaction (Slack reactions_add takes
+    # the bare name without colons).
+    react_emoji: str = "eyes"
 
 
 class DiscordConfig(BaseChannelConfig):
@@ -59,6 +62,8 @@ class FeishuConfig(BaseChannelConfig):
     group_policy: str = "managed_or_mention"
     bot_open_id: str = ""
     bot_names: list[str] = Field(default_factory=lambda: ["ohmo", "openclaw", "openharness"])
+    # Emoji type used for the "processing" reaction (e.g. THUMBSUP, OK, EYES, DONE).
+    react_emoji: str = "OK"
     domain: str = "https://open.feishu.cn"  # use https://open.larksuite.com for Lark international
 
 
