@@ -1,0 +1,84 @@
+# Step 1: 基础镜像
+FROM debian:bookworm
+
+# Step 2: 环境变量
+ENV DEBIAN_FRONTEND=noninteractive \
+    LANG=C.UTF-8 \
+    TZ=Asia/Shanghai \
+    PIP_ROOT_USER_ACTION=ignore \
+    UV_INSTALL_DIR=/opt/uv/bin \
+    UV_PYTHON_INSTALL_DIR=/opt/uv/python \
+    UV_TOOL_DIR=/opt/uv/tools \
+    UV_CACHE_DIR=/opt/uv/cache \
+    NPM_CONFIG_PREFIX=/opt/npm-global \
+    PATH="/opt/uv/bin:/opt/npm-global/bin:/usr/local/bin:/usr/bin:/bin:$PATH" \
+    UV_DEFAULT_INDEX=https://pypi.tuna.tsinghua.edu.cn/simple
+
+# Step 3: 时区
+RUN ln -snf /usr/share/zoneinfo/$TZ /etc/localtime && echo $TZ > /etc/timezone
+
+# Step 4: apt 源换为清华 HTTP 源
+RUN set -eux; \
+    SRC=/etc/apt/sources.list.d/debian.sources; \
+    if [ -f "$SRC" ]; then \
+        sed -i \
+            -e 's|http://deb.debian.org/debian|http://mirrors.tuna.tsinghua.edu.cn/debian|g' \
+            -e 's|https://deb.debian.org/debian|http://mirrors.tuna.tsinghua.edu.cn/debian|g' \
+            -e 's|http://security.debian.org/debian-security|http://mirrors.tuna.tsinghua.edu.cn/debian-security|g' \
+            -e 's|https://security.debian.org/debian-security|http://mirrors.tuna.tsinghua.edu.cn/debian-security|g' \
+            "$SRC"; \
+    fi; \
+    if [ -f /etc/apt/sources.list ]; then \
+        sed -i \
+            -e 's|deb.debian.org|mirrors.tuna.tsinghua.edu.cn|g' \
+            -e 's|security.debian.org/debian-security|mirrors.tuna.tsinghua.edu.cn/debian-security|g' \
+            /etc/apt/sources.list; \
+    fi
+
+# Step 5: 安装基础工具包
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends \
+        ca-certificates \
+        curl wget git vim less sudo gnupg openssh-client bash-completion \
+        iproute2 iputils-ping dnsutils net-tools procps \
+        unzip tar xz-utils \
+    && apt-get clean && rm -rf /var/lib/apt/lists/*
+
+# Step 6: 安装 Node.js 26 + 升级 npm
+RUN curl -fsSL https://deb.nodesource.com/setup_26.x | bash - \
+    && apt-get install -y nodejs \
+    && npm install -g npm@latest \
+    && apt-get clean && rm -rf /var/lib/apt/lists/*
+
+# Step 7: 安装 uv
+RUN curl -LsSf https://astral.sh/uv/install.sh | sh
+
+# Step 8: 安装并固定 Python 3.15
+RUN uv python install 3.15 \
+    && uv python pin 3.15
+
+# Step 9: git 配置 HTTP/1.1（修复 GitHub HTTP/2 framing 错误）
+RUN git config --global http.version HTTP/1.1 \
+    && git config --global http.postBuffer 524288000 \
+    && git config --global http.lowSpeedLimit 1000 \
+    && git config --global http.lowSpeedTime 600
+
+# Step 10: 克隆 OpenHarness + 创建虚拟环境 + 同步依赖
+RUN set -eux; \
+    cd /root; \
+    for i in 1 2 3; do \
+        git clone https://github.com/biglanmao/OpenHarness.git /root/OpenHarness \
+            && break; \
+        echo "clone 第 $i 次失败，重试中…"; rm -rf /root/OpenHarness; sleep 5; \
+    done; \
+	test -d /root/OpenHarness/.git || { echo "clone 连续 3 次失败，终止构建"; exit 1; }; \
+    cd /root/OpenHarness; \
+	git checkout local-fixes; \
+	git branch --show-current; \
+	uv venv --python 3.15; \
+    uv sync --extra dev
+
+
+# Step 11: 工作目录与默认命令
+WORKDIR /root/project
+CMD ["/bin/bash"]
