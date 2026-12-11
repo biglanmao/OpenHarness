@@ -124,6 +124,23 @@ class OhmoSessionRuntimePool:
     def active_sessions(self) -> int:
         return len(self._bundles)
 
+    async def shutdown(self) -> None:
+        """Close every live session bundle.
+
+        Idempotent: the bundle map is cleared before closing, so a second call
+        is a no-op. One failing bundle must not block the rest, otherwise the
+        MCP stdio child processes behind the others keep the event loop from
+        ever finishing shutdown.
+        """
+        bundles = list(self._bundles.items())
+        self._bundles.clear()
+        for session_key, bundle in bundles:
+            try:
+                await close_runtime(bundle)
+                logger.info("ohmo runtime closed session_key=%s", session_key)
+            except Exception:
+                logger.exception("ohmo runtime failed to close session_key=%s", session_key)
+
     def _remote_admin_allowed(self, command) -> bool:
         if not getattr(command, "remote_admin_opt_in", False):
             return False

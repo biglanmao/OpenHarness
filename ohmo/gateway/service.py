@@ -263,10 +263,11 @@ class OhmoGatewayService:
             last_error = str(exc)
             raise
         finally:
-            self._bridge.stop()
+            await self._bridge.stop_and_wait()
             for task in tasks:
                 task.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)
+            await self._runtime_pool.shutdown()
             await self._manager.stop_all()
             with contextlib.suppress(FileNotFoundError):
                 if self.pid_file.read_text(encoding="utf-8").strip() == pid:

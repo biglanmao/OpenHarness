@@ -142,6 +142,18 @@ class OhmoGatewayBridge:
             self._session_cancel_reasons[session_key] = "gateway stopping"
             task.cancel()
 
+    async def stop_and_wait(self, timeout: float = 3.0) -> None:
+        """Stop the bridge and give in-flight session tasks a bounded window.
+
+        ``stop()`` only cancels the tasks. Waiting for them here means the
+        runtime bundles are no longer in use by the time the gateway closes
+        them, instead of racing a session task that is still unwinding.
+        """
+        self.stop()
+        tasks = list(self._session_tasks.values())
+        if tasks:
+            await asyncio.wait(tasks, timeout=timeout)
+
     async def _handle_stop(self, message, session_key: str) -> None:
         stopped = await self._interrupt_session(
             session_key,
