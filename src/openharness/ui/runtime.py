@@ -32,6 +32,7 @@ from openharness.engine.messages import (
 from openharness.engine.query import MaxTurnsExceeded
 from openharness.engine.stream_events import StreamEvent
 from openharness.hooks import HookEvent, HookExecutionContext, HookExecutor, load_hook_registry
+from openharness.hooks.hot_reload import HookReloader
 from openharness.mcp.client import McpClientManager
 from openharness.mcp.config import load_mcp_server_configs
 from openharness.permissions import PermissionChecker
@@ -161,14 +162,6 @@ class RuntimeBundle:
     def hook_summary(self) -> str:
         """Return the current hook summary."""
         return load_hook_registry(self.current_settings(), self.current_plugins()).summary()
-
-    def refresh_hooks(self) -> None:
-        """Reload settings and plugin hooks before handling the next message."""
-        if self.external_api_client:
-            return
-        self.hook_executor.update_registry(
-            load_hook_registry(self.current_settings(), self.current_plugins())
-        )
 
     def plugin_summary(self) -> str:
         """Return the current plugin summary."""
@@ -361,8 +354,9 @@ async def build_runtime(
             keybindings=load_keybindings(),
         )
     )
+    hook_reloader = HookReloader(get_config_file_path())
     hook_executor = HookExecutor(
-        load_hook_registry(settings, plugins),
+        hook_reloader.current_registry() if api_client is None else load_hook_registry(settings, plugins),
         HookExecutionContext(
             cwd=Path(cwd).resolve(),
             api_client=resolved_api_client,
@@ -634,7 +628,10 @@ async def handle_line(
     user_message: ConversationMessage | None = None,
 ) -> bool:
     """Handle one submitted line for either headless or TUI rendering."""
-    bundle.refresh_hooks()
+    if not bundle.external_api_client:
+        bundle.hook_executor.update_registry(
+            load_hook_registry(bundle.current_settings(), bundle.current_plugins())
+        )
 
     command_context = CommandContext(
         engine=bundle.engine,

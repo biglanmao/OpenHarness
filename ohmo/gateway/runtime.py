@@ -245,9 +245,6 @@ class OhmoSessionRuntimePool:
         command_prompt = (message.content or "").strip()
         session_cwd = self._cwd_for_message(message)
         bundle = await self.get_bundle(session_key, latest_user_prompt=user_prompt, cwd=session_cwd)
-        refresh_hooks = getattr(bundle, "refresh_hooks", None)
-        if callable(refresh_hooks):
-            refresh_hooks()
         logger.info(
             "ohmo runtime processing start channel=%s chat_id=%s session_key=%s session_id=%s content=%r",
             message.channel,
