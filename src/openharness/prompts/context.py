@@ -111,9 +111,13 @@ def build_runtime_system_prompt(
     extra_skill_dirs: Iterable[str | Path] | None = None,
     extra_plugin_roots: Iterable[str | Path] | None = None,
     include_project_memory: bool = True,
-    include_plugin_tools: bool = True,
+    include_plugin_tools: bool = False,
 ) -> str:
-    """Build the runtime system prompt with project instructions and memory."""
+    """Build the runtime system prompt with project instructions and memory.
+
+    The skills section only needs plugin metadata, so plugin tool modules are not
+    imported unless a caller explicitly opts in.
+    """
     if is_coordinator_mode():
         sections = [get_coordinator_system_prompt()]
     else:
