@@ -1,24 +1,39 @@
 # OpenHarness 扩展和增强
 
-> 本文件是**新增**的扩展说明，不替代、不修改上游的 `README.md` / `README.zh-CN.md`。
-> 上游代码（`src/openharness/**`、`ohmo/**`、`pyproject.toml` 等）保持原样，以便随时与港大项目同步。
+> 本文件说明本仓库在 OpenHarness（上游）之上的定位、扩展与本地修改约定；不替代上游 `README.md` / `README.zh-CN.md`。
 
 ## 1. 定位与原则
 
-本工作区在 OpenHarness（上游）之上做**纯扩展**：
+本仓库是 OpenHarness 的 fork，在 `local-fixes` 分支上**直接维护对上游代码的修改**（hotfix、性能优化、资源加载重构等），同时支持以独立扩展包的方式增加新能力：
 
-1. **不改上游已跟踪文件**——包括 `src/`、`ohmo/`、`pyproject.toml`、`README*.md`。
-2. **扩展独立成包**——新增代码只放在 `extensions/`（或独立仓库），可 `pip install -e` 单独升级。
-3. **上游可随时同步**——`git pull` / `rebase` 的冲突面尽量为 0；扩展失效时能明确报错，而不是静默降级。
-4. **上游 bug 用包装修复**——优先子类化 / 运行时适配，不直接改上游实现。
+1. **允许直接修改上游代码**——`src/openharness/**`、`ohmo/**` 等上游跟踪文件可以直接改；每笔修改用独立 commit 记录，便于审查与回溯。
+2. **扩展独立成包（可选）**——新功能/新通道也可以放在 `extensions/`（或独立仓库），可 `pip install -e` 单独升级；不强制要求所有改动都走扩展。
+3. **上游同步需处理冲突**——同步上游时通过 `git pull` / `rebase` / `cherry-pick` 处理本地修改带来的冲突，不再承诺 `git diff upstream/main -- src/ ohmo/` 为空。
+4. **上游 bug 可直接修**——修复或重构可直接落在上游实现中；需要隔离风险时再用子类化/包装。
 5. **配置是唯一开关**——是否启用扩展通道、通道参数、白名单，全部由 `gateway.json` 决定。
 
-## 2. 目录约定
+## 2. 本地新增功能与修改（local-fixes）
+
+- **插件资源加载分层重构（v2，`60962ed`）**
+  - 新增清单字段注册与动态校验：`plugins/fields.py`（`register_plugin_field` / pydantic 动态模型 / `load_plugin_manifest`），内置字段由各资源域在 import 时自行注册。
+  - 新增 L1 统一插件发现：`plugins/discovery.py`（一次扫描产出 `(manifest, path, enabled)`，slots 为绝对路径）。
+  - 各资源域统一加载入口：`load_skills`、`load_commands_from_plugins`、`load_agents`、`load_tools`、`load_plugin_hooks_from_plugins`、`load_mcp_configs`。
+  - 新增上层装配入口 `ui/resources.py`：`RuntimeResources`、`load_resources`、`legacy_resource_loader`、`v2_enabled`；默认仍走老链路，设置 `OPENHARNESS_RESOURCE_V2=1|true|yes` 后进程走 v2。
+  - `ui/runtime.py` 保留基线 `build_runtime`，新增 `build_runtime_v2`、`RuntimeBundleV2`、`refresh_runtime_client_v2`，import 时按环境变量绑定入口。
+  - `cli.py` 新增 v2 命令（`mcp list-v2`、`plugin list-v2` / `enable-v2` / `disable-v2`）；`commands/registry.py` 新增模块级 v2 `/plugin`、`/reload-plugins` handler；`prompts/context.py` 支持注入 `skill_registry`，`ohmo/gateway/runtime.py` 向 system prompt 传入 `bundle.skill_registry`。
+  - 效果：v2 下每条消息插件加载 0 次（旧链路每条消息约 4 次 `load_plugins`）。
+- **System prompt 性能优化（`68fe662`）**：`build_runtime_system_prompt` 的 `include_plugin_tools` 默认 `False`，只读取技能元数据，不 import 插件工具模块。
+- **MCP 兼容修复（`5dc5ec6`）**：`mcp/client.py` 的 `_field` 支持 camelCase 属性（`inputSchema` / `structuredContent`），兼容 `mcp 1.x`。
+- **ohmo gateway 退出修复（`1b7c609`）**：退出时关闭 `OhmoSessionRuntimePool` 中的 runtime bundle，避免 MCP stdio 子进程阻塞进程退出。
+- **文件系统监控模块 `fs_watcher`（`d7659a6`）**：新增 `src/openharness/fs_watcher/`（`FileWatcher`、`FileWatcherSubscriber`、`WatchReceiver`、节流/去抖、软链与缺失路径兜底、`SubscriptionManager` 脏信号）；当前仅有模块与测试，尚未接入 runtime/gateway。
+- **其他本地修改**：Feishu/Slack `react_emoji` 默认值修复（`a1aa37c`）、Dockerfile 构建文件（`889476c`）等。
+
+## 3. 目录约定
 
 ```text
-OpenHarness/                     # 上游仓库，保持干净
-├── src/openharness/             #   不修改
-├── ohmo/                        #   不修改
+OpenHarness/                     # 上游仓库 + local-fixes 本地修改
+├── src/openharness/             #   上游源码（含 local-fixes 修改）
+├── ohmo/                        #   上游源码（含 local-fixes 修改）
 ├── README.extensions.md         # 本文件（新增）
 ├── docs/extensions/             # 扩展设计与计划（新增）
 │   └── ohmo-multi-channel-plan.md
@@ -39,7 +54,7 @@ OpenHarness/                     # 上游仓库，保持干净
 
 当前阶段只有文档；代码目录在计划 M0/M1 落地时创建。
 
-## 3. 使用方式（目标形态）
+## 4. 使用方式（目标形态）
 
 ```bash
 # 安装扩展（不触碰上游依赖）
@@ -57,7 +72,7 @@ ohmo-ext gateway status
 - `gateway start/restart` 拉起子进程时使用 `python -m ohmo_ext.gateway`，
   保证 detached 进程和 `execv` 重启后补丁仍在。
 
-## 4. 扩展点（均为上游公开/稳定可观察符号）
+## 5. 扩展点（均为上游公开/稳定可观察符号）
 
 | 扩展点 | 位置 | 用途 | 风险 |
 | --- | --- | --- | --- |
@@ -77,19 +92,19 @@ ohmo-ext gateway status
 - 交互式配置向导只支持 4 个通道（`ohmo/cli.py:54`），QQ 等需要手改 JSON 或走扩展向导。
 - 网关子进程和原地重启都写死 `python -m ohmo`（`ohmo/gateway/service.py:156,285`）。
 
-## 5. 兼容性约定
+## 6. 兼容性约定
 
 - `compat.py` 在 bootstrap 前校验：上游包版本、目标模块存在、关键方法签名、`extra="allow"` 行为。
 - 校验失败**直接抛错并提示期望的上游 commit**，禁止“看起来能跑”的静默降级。
 - 扩展固定声明兼容的上游版本区间；升级上游时先跑 `pytest extensions/ohmo_ext/tests/test_upstream_compat.py`。
-- 已记录的本地 `local-fixes` 热修（如 `qq.py` 的 `secret` → `app_secret`）应逐步迁移进扩展，
-  迁移完成后恢复上游文件，使 `git diff upstream/main -- src/ ohmo/` 归零。
+- 本地 `local-fixes` 热修（如 `qq.py` 的 `secret` → `app_secret`、插件资源加载重构等）直接保留在上游文件中；
+  是否迁移进扩展按需决定，不要求恢复上游文件或使 `git diff upstream/main -- src/ ohmo/` 归零。
 
-## 6. 文档索引
+## 7. 文档索引
 
 - [ohmo 多渠道扩展计划](docs/extensions/ohmo-multi-channel-plan.md) —— 首个要解决的问题、方案、里程碑与验收标准。
 
-## 7. 状态
+## 8. 状态
 
 | 项 | 状态 |
 | --- | --- |
