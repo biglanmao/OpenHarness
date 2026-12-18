@@ -37,7 +37,7 @@ def _field(obj: Any, name: str, default: Any = None) -> Any:
     """
     if obj is None:
         return default
-    for candidate in (name, name + "_", name.replace("_", "")):
+    for candidate in (name, name + "_", name.replace("_", ""), _to_camel(name)):
         if hasattr(obj, candidate):
             return getattr(obj, candidate)
     for key in (name, _to_camel(name)):
