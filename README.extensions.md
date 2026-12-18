@@ -1,4 +1,4 @@
-# OpenHarness 扩展层（ohmo_ext）
+# OpenHarness 扩展和增强
 
 > 本文件是**新增**的扩展说明，不替代、不修改上游的 `README.md` / `README.zh-CN.md`。
 > 上游代码（`src/openharness/**`、`ohmo/**`、`pyproject.toml` 等）保持原样，以便随时与港大项目同步。
