@@ -21,6 +21,7 @@ from openharness.permissions.modes import PermissionMode
 from openharness.prompts.claudemd import load_claude_md_prompt
 from openharness.prompts.system_prompt import build_system_prompt
 from openharness.skills.loader import load_skill_registry
+from openharness.skills.registry import SkillRegistry
 
 
 def _build_skills_section(
@@ -30,9 +31,15 @@ def _build_skills_section(
     extra_plugin_roots: Iterable[str | Path] | None = None,
     settings: Settings | None = None,
     include_plugin_tools: bool = True,
+    skill_registry: SkillRegistry | None = None,
 ) -> str | None:
-    """Build a system prompt section listing available skills."""
-    registry = load_skill_registry(
+    """Build a system prompt section listing available skills.
+
+    ``skill_registry`` is an injected, already-assembled registry (framework
+    refactor); when omitted the registry is loaded on demand (legacy
+    behavior).
+    """
+    registry = skill_registry or load_skill_registry(
         cwd,
         extra_skill_dirs=extra_skill_dirs,
         extra_plugin_roots=extra_plugin_roots,
@@ -111,13 +118,10 @@ def build_runtime_system_prompt(
     extra_skill_dirs: Iterable[str | Path] | None = None,
     extra_plugin_roots: Iterable[str | Path] | None = None,
     include_project_memory: bool = True,
-    include_plugin_tools: bool = False,
+    include_plugin_tools: bool = True,
+    skill_registry: SkillRegistry | None = None,
 ) -> str:
-    """Build the runtime system prompt with project instructions and memory.
-
-    The skills section only needs plugin metadata, so plugin tool modules are not
-    imported unless a caller explicitly opts in.
-    """
+    """Build the runtime system prompt with project instructions and memory."""
     if is_coordinator_mode():
         sections = [get_coordinator_system_prompt()]
     else:
@@ -146,6 +150,7 @@ def build_runtime_system_prompt(
         extra_plugin_roots=extra_plugin_roots,
         settings=settings,
         include_plugin_tools=include_plugin_tools,
+        skill_registry=skill_registry,
     )
     if skills_section and not is_coordinator_mode():
         sections.append(skills_section)

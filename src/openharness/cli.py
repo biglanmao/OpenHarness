@@ -393,6 +393,13 @@ def _evaluate_dry_run_readiness(
     return {"level": level, "reasons": reasons, "next_actions": deduped_actions}
 
 
+def _discover_plugin_manifests(settings, cwd: str | Path):
+    """Discovery-only plugin listing: (manifest, path, enabled), zero domain parsing."""
+    from openharness.plugins.discovery import discover_plugin_manifests
+
+    return discover_plugin_manifests(settings, cwd)
+
+
 def _build_dry_run_preview(
     *,
     prompt: str | None,
@@ -596,6 +603,255 @@ def _build_dry_run_preview(
         validation=preview["validation"],
     )
     return preview
+
+
+def _build_dry_run_preview_v2(
+    *,
+    prompt: str | None,
+    cwd: str,
+    model: str | None,
+    max_turns: int | None,
+    base_url: str | None,
+    system_prompt: str | None,
+    append_system_prompt: str | None,
+    api_key: str | None,
+    api_format: str | None,
+    permission_mode: str | None,
+    effort: str | None = None,
+) -> dict[str, object]:
+    from openharness.api.provider import auth_status, detect_provider
+    from openharness.commands import create_default_command_registry
+    from openharness.config import get_config_file_path, load_settings
+    from openharness.prompts.context import build_runtime_system_prompt
+    from openharness.skills.loader import build_skill_registry
+    from openharness.tools import create_default_tool_registry
+    from openharness.ui.runtime import (
+        _plugin_mcp_configs,
+        _resolve_api_client_from_settings,
+        load_resources,
+    )
+
+    resolved_cwd = str(Path(cwd).expanduser().resolve())
+    settings = load_settings().merge_cli_overrides(
+        model=model,
+        max_turns=max_turns,
+        base_url=base_url,
+        system_prompt=system_prompt,
+        api_key=api_key,
+        api_format=api_format,
+        permission_mode=permission_mode,
+        effort=effort,
+    )
+    provider = detect_provider(settings)
+    auth = auth_status(settings)
+    profile_name, profile = settings.resolve_profile()
+
+    resources = load_resources(settings, resolved_cwd, include_tools=False)
+    skill_registry = build_skill_registry(resolved_cwd, settings=settings, plugin_skills=resources.skills)
+    command_registry = create_default_command_registry(plugin_commands=resources.commands)
+    command_match = command_registry.lookup(prompt) if prompt else None
+    skills = skill_registry.list_skills()
+    mcp_servers = resources.mcp_servers
+    tool_registry = create_default_tool_registry()
+    tool_schemas = []
+    for tool_schema in tool_registry.to_api_schema():
+        args_preview = _schema_argument_preview(tool_schema)
+        tool_schemas.append(
+            {
+                "name": str(tool_schema.get("name") or ""),
+                "description": str(tool_schema.get("description") or ""),
+                **args_preview,
+            }
+        )
+
+    client_validation = {"status": "ok", "detail": ""}
+    try:
+        with redirect_stderr(StringIO()):
+            _resolve_api_client_from_settings(settings)
+    except SystemExit:
+        client_validation = {"status": "error", "detail": "runtime client could not be resolved with current auth/config"}
+    except Exception as exc:  # pragma: no cover - defensive diagnostic path
+        client_validation = {"status": "error", "detail": str(exc)}
+
+    preview_prompt = prompt.strip() if prompt else None
+    prompt_seed = preview_prompt
+    if append_system_prompt:
+        appended = append_system_prompt.strip()
+        if appended:
+            existing = settings.system_prompt or ""
+            settings = settings.model_copy(update={"system_prompt": f"{existing}\n\n{appended}".strip()})
+    system_prompt_text = build_runtime_system_prompt(
+        settings,
+        cwd=resolved_cwd,
+        latest_user_prompt=prompt_seed,
+        include_plugin_tools=False,
+        skill_registry=skill_registry,
+    )
+
+    command_entries = []
+    for command in command_registry.list_commands():
+        behavior = _dry_run_command_behavior(command.name)
+        command_entries.append(
+            {
+                "name": command.name,
+                "description": command.description,
+                "remote_invocable": command.remote_invocable,
+                "remote_admin_opt_in": command.remote_admin_opt_in,
+                "behavior": behavior,
+            }
+        )
+
+    recommendations = _recommend_preview_candidates(
+        preview_prompt,
+        skills=skills,
+        tool_schemas=tool_schemas,
+        command_entries=command_entries,
+    )
+
+    if preview_prompt:
+        if preview_prompt.startswith("/") and command_match is not None:
+            matched_command = command_match[0]
+            behavior = _dry_run_command_behavior(matched_command.name)
+            entrypoint = {
+                "kind": "slash_command",
+                "command": matched_command.name,
+                "args": command_match[1],
+                "description": matched_command.description,
+                "remote_invocable": matched_command.remote_invocable,
+                "remote_admin_opt_in": matched_command.remote_admin_opt_in,
+                "behavior": behavior["kind"],
+                "detail": (
+                    f"Input resolves to /{matched_command.name}. "
+                    f"{behavior['detail']} Dry-run does not execute the command handler."
+                ),
+            }
+        elif preview_prompt.startswith("/") and command_match is None:
+            entrypoint = {
+                "kind": "unknown_slash_command",
+                "detail": "Input starts with / but does not match a registered slash command.",
+            }
+        else:
+            entrypoint = {
+                "kind": "model_prompt",
+                "detail": (
+                    "The first live step would be a model request. "
+                    "Exact tool calls and parameters are decided by the model at runtime."
+                ),
+            }
+    else:
+        entrypoint = {
+            "kind": "interactive_session",
+            "detail": "OpenHarness would start and wait for user input. No model or tool call happens until you submit one.",
+        }
+
+    preview = {
+        "mode": "dry-run",
+        "cwd": resolved_cwd,
+        "config_path": str(get_config_file_path()),
+        "prompt": preview_prompt,
+        "prompt_preview": _safe_short(preview_prompt or "", limit=220) if preview_prompt else "",
+        "settings": {
+            "active_profile": profile_name,
+            "profile_label": profile.label,
+            "provider": provider.name,
+            "api_format": settings.api_format,
+            "model": settings.model,
+            "base_url": settings.base_url or "",
+            "permission_mode": settings.permission.mode.value,
+            "max_turns": settings.max_turns,
+            "effort": settings.effort,
+            "passes": settings.passes,
+        },
+        "validation": {
+            "auth_status": auth,
+            "api_client": client_validation,
+            "system_prompt_chars": len(system_prompt_text),
+            "mcp_validation": "skipped in dry-run (configured only; external servers are not started)",
+        },
+        "entrypoint": entrypoint,
+        "commands": command_entries,
+        "skills": [
+            {
+                "name": skill.name,
+                "description": skill.description,
+                "source": skill.source,
+            }
+            for skill in skills
+        ],
+        "tools": tool_schemas,
+        "recommendations": recommendations,
+        "plugins": [
+            {
+                "name": manifest.name,
+                "enabled": enabled,
+                "skills": sum(
+                    1 for skill in resources.skills if skill.source == f"plugin:{manifest.name}"
+                ),
+                "commands": sum(
+                    1
+                    for command in resources.commands
+                    if command.source == f"plugin:{manifest.name}"
+                ),
+                "agents": sum(
+                    1
+                    for agent in resources.agents
+                    if _path_is_within(agent.base_dir or "", str(path))
+                ),
+                "mcp_servers": len(
+                    _plugin_mcp_configs(path, manifest.slots.get("mcp", []))
+                ),
+            }
+            for manifest, path, enabled in resources.manifests
+        ],
+        "mcp_servers": [
+            _validate_mcp_server(name, config)
+            for name, config in sorted(mcp_servers.items())
+        ],
+        "system_prompt_preview": _safe_short(system_prompt_text, limit=600),
+    }
+    mcp_errors = sum(1 for entry in preview["mcp_servers"] if entry.get("status") == "error")
+    preview["validation"]["mcp_errors"] = mcp_errors
+    preview["readiness"] = _evaluate_dry_run_readiness(
+        prompt=preview_prompt,
+        entrypoint=preview["entrypoint"],
+        validation=preview["validation"],
+    )
+    return preview
+
+
+def _path_is_within(candidate: str, root: str) -> bool:
+    """Return True when *candidate* is inside *root* (path-prefix safe)."""
+    if not candidate or not root:
+        return False
+    try:
+        return os.path.commonpath([candidate, root]) == root
+    except ValueError:
+        return False
+
+
+_PREVIEW_STOPWORDS = {
+    "a",
+    "an",
+    "and",
+    "bug",
+    "by",
+    "fix",
+    "for",
+    "get",
+    "help",
+    "in",
+    "of",
+    "on",
+    "or",
+    "please",
+    "show",
+    "test",
+    "that",
+    "the",
+    "this",
+    "to",
+    "with",
+}
 
 
 def _format_dry_run_preview(preview: dict[str, object]) -> str:
@@ -802,6 +1058,28 @@ def mcp_list() -> None:
         print(f"  {name}: {transport}")
 
 
+def _mcp_list_v2() -> None:
+    """List configured MCP servers."""
+    from openharness.config import load_settings
+    from openharness.ui.runtime import load_resources
+
+    settings = load_settings()
+    resources = load_resources(settings, str(Path.cwd()), include_tools=False)
+    configs = resources.mcp_servers
+    if not configs:
+        print("No MCP servers configured.")
+        return
+    for name, cfg in configs.items():
+        transport = cfg.get("transport", cfg.get("command", "unknown"))
+        print(f"  {name}: {transport}")
+
+
+@mcp_app.command("list-v2")
+def mcp_list_v2() -> None:
+    """List configured MCP servers (v2 resource chain)."""
+    _mcp_list_v2()
+
+
 @mcp_app.command("add")
 def mcp_add(
     name: str = typer.Argument(..., help="Server name"),
@@ -857,6 +1135,26 @@ def plugin_list() -> None:
         print(f"  {plugin.name} [{status}] - {plugin.description or ''}")
 
 
+def _plugin_list_v2() -> None:
+    """List installed plugins."""
+    from openharness.config import load_settings
+
+    settings = load_settings()
+    manifests = _discover_plugin_manifests(settings, str(Path.cwd()))
+    if not manifests:
+        print("No plugins installed.")
+        return
+    for manifest, _path, enabled in manifests:
+        status = "enabled" if enabled else "disabled"
+        print(f"  {manifest.name} [{status}] - {manifest.description or ''}")
+
+
+@plugin_app.command("list-v2")
+def plugin_list_v2() -> None:
+    """List installed plugins (v2 resource chain)."""
+    _plugin_list_v2()
+
+
 @plugin_app.command("install")
 def plugin_install(
     source: str = typer.Argument(..., help="Plugin source (path or URL)"),
@@ -900,6 +1198,23 @@ def _set_plugin_enabled(name: str, enabled: bool) -> None:
     print(f"{action} plugin '{name}'. Restart session to reload.")
 
 
+def _set_plugin_enabled_v2(name: str, enabled: bool) -> None:
+    from openharness.config import load_settings, save_settings
+
+    settings = load_settings()
+    manifests = _discover_plugin_manifests(settings, Path.cwd())
+    if not any(manifest.name == name for manifest, _path, _enabled in manifests):
+        typer.echo(
+            f"Plugin '{name}' is not installed. Run 'oh plugin list' to see available plugins.",
+            err=True,
+        )
+        raise typer.Exit(code=1)
+    settings.enabled_plugins[name] = enabled
+    save_settings(settings)
+    action = "Enabled" if enabled else "Disabled"
+    print(f"{action} plugin '{name}'. Restart session to reload.")
+
+
 @plugin_app.command("enable")
 def plugin_enable(
     name: str = typer.Argument(..., help="Plugin name to enable"),
@@ -914,6 +1229,22 @@ def plugin_disable(
 ) -> None:
     """Disable an installed plugin."""
     _set_plugin_enabled(name, False)
+
+
+@plugin_app.command("enable-v2")
+def plugin_enable_v2(
+    name: str = typer.Argument(..., help="Plugin name to enable"),
+) -> None:
+    """Enable an installed plugin (v2 resource chain)."""
+    _set_plugin_enabled_v2(name, True)
+
+
+@plugin_app.command("disable-v2")
+def plugin_disable_v2(
+    name: str = typer.Argument(..., help="Plugin name to disable"),
+) -> None:
+    """Disable an installed plugin (v2 resource chain)."""
+    _set_plugin_enabled_v2(name, False)
 
 
 # ---- cron subcommands ----
@@ -2636,3 +2967,17 @@ def main(
             effort=effort,
         )
     )
+
+# ---------------------------------------------------------------------------
+# Module-level switch (import-time binding, process-level): when the user sets
+# OPENHARNESS_RESOURCE_V2, the public name binds to the v2 implementation.
+# Same pattern as build_runtime in ui/runtime.py.
+# ---------------------------------------------------------------------------
+
+
+def _v2_env_enabled() -> bool:
+    return os.environ.get("OPENHARNESS_RESOURCE_V2", "").strip().lower() in {"1", "true", "yes"}
+
+
+if _v2_env_enabled():  # noqa: F811
+    _build_dry_run_preview = _build_dry_run_preview_v2

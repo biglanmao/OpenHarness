@@ -722,6 +722,7 @@ class OhmoSessionRuntimePool:
             extra_skill_dirs=getattr(bundle, "extra_skill_dirs", ()),
             extra_plugin_roots=getattr(bundle, "extra_plugin_roots", ()),
             include_project_memory=False,
+            skill_registry=getattr(bundle, "skill_registry", None),
         )
 
     def _cwd_for_message(self, message: InboundMessage) -> str:

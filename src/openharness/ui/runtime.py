@@ -32,16 +32,27 @@ from openharness.engine.messages import (
 from openharness.engine.query import MaxTurnsExceeded
 from openharness.engine.stream_events import StreamEvent
 from openharness.hooks import HookEvent, HookExecutionContext, HookExecutor, load_hook_registry
+from openharness.hooks.loader import load_hook_registry_from_sources
 from openharness.hooks.hot_reload import HookReloader
 from openharness.mcp.client import McpClientManager
 from openharness.mcp.config import load_mcp_server_configs
 from openharness.permissions import PermissionChecker
 from openharness.plugins import load_plugins
 from openharness.prompts import build_runtime_system_prompt
+from openharness.skills.loader import build_skill_registry
+from openharness.skills.registry import SkillRegistry
 from openharness.state import AppState, AppStateStore
 from openharness.services.session_backend import DEFAULT_SESSION_BACKEND, SessionBackend
 from openharness.tools import ToolRegistry, create_default_tool_registry
+from openharness.ui.resources import (
+    RuntimeResources,
+    _plugin_mcp_configs,
+    legacy_resource_loader,
+    load_resources,
+    v2_enabled,
+)
 from openharness.keybindings import load_keybindings
+
 
 PermissionPrompt = Callable[[str, str], Awaitable[bool]]
 AskUserPrompt = Callable[[str], Awaitable[str]]
@@ -139,6 +150,8 @@ class RuntimeBundle:
     memory_backend: MemoryCommandBackend | None = None
     include_project_memory: bool = True
     autodream_context: dict[str, object] | None = None
+    resources: RuntimeResources | None = None
+    skill_registry: SkillRegistry | None = None
 
     def current_settings(self):
         """Return the effective settings for this session.
@@ -187,6 +200,38 @@ class RuntimeBundle:
                 lines.append(f"  tools: {', '.join(tool.name for tool in status.tools)}")
             if status.resources:
                 lines.append(f"  resources: {', '.join(resource.uri for resource in status.resources)}")
+        return "\n".join(lines)
+
+
+class RuntimeBundleV2(RuntimeBundle):
+    """RuntimeBundle for the v2 resource-loading chain.
+
+    The resource snapshot supplies plugin/hook summaries; the base class
+    methods stay untouched (legacy behavior).
+    """
+
+    def current_plugins(self):
+        if self.resources is None:
+            return super().current_plugins()
+        return list(self.resources.manifests)
+
+    def hook_summary(self) -> str:
+        if self.resources is None:
+            return super().hook_summary()
+        return load_hook_registry_from_sources(
+            self.current_settings(), self.resources.plugin_hooks
+        ).summary()
+
+    def plugin_summary(self) -> str:
+        if self.resources is None:
+            return super().plugin_summary()
+        manifests = list(self.resources.manifests)
+        if not manifests:
+            return "No plugins discovered."
+        lines = ["Plugins:"]
+        for manifest, _path, enabled in manifests:
+            state = "enabled" if enabled else "disabled"
+            lines.append(f"- {manifest.name} [{state}] {manifest.description}")
         return "\n".join(lines)
 
 
@@ -471,6 +516,218 @@ async def build_runtime(
     )
 
 
+async def build_runtime_v2(
+    *,
+    prompt: str | None = None,
+    cwd: str | None = None,
+    model: str | None = None,
+    max_turns: int | None = None,
+    effort: str | None = None,
+    base_url: str | None = None,
+    system_prompt: str | None = None,
+    api_key: str | None = None,
+    api_format: str | None = None,
+    active_profile: str | None = None,
+    api_client: SupportsStreamingMessages | None = None,
+    permission_prompt: PermissionPrompt | None = None,
+    ask_user_prompt: AskUserPrompt | None = None,
+    edit_approval_prompt: EditApprovalPrompt | None = None,
+    restore_messages: list[dict] | None = None,
+    restore_tool_metadata: dict[str, object] | None = None,
+    enforce_max_turns: bool = True,
+    session_backend: SessionBackend | None = None,
+    permission_mode: str | None = None,
+    extra_skill_dirs: Iterable[str | Path] | None = None,
+    extra_plugin_roots: Iterable[str | Path] | None = None,
+    memory_backend: MemoryCommandBackend | None = None,
+    include_project_memory: bool = True,
+    autodream_context: dict[str, object] | None = None,
+    resource_loader: Callable[..., RuntimeResources] | None = None,
+) -> RuntimeBundle:
+    """Build the shared runtime for an OpenHarness session."""
+    settings_overrides: dict[str, Any] = {
+        "model": model,
+        "max_turns": max_turns,
+        "effort": effort,
+        "base_url": base_url,
+        "system_prompt": system_prompt,
+        "api_key": api_key,
+        "api_format": api_format,
+        "active_profile": active_profile,
+        "permission_mode": permission_mode,
+    }
+    settings = load_settings().merge_cli_overrides(**settings_overrides)
+    cwd = str(Path(cwd).expanduser().resolve()) if cwd else str(Path.cwd())
+    normalized_skill_dirs = tuple(str(Path(path).expanduser().resolve()) for path in (extra_skill_dirs or ()))
+    normalized_plugin_roots = tuple(str(Path(path).expanduser().resolve()) for path in (extra_plugin_roots or ()))
+    resource_loader_fn = resource_loader or load_resources
+    resources = resource_loader_fn(
+        settings,
+        cwd,
+        extra_skill_dirs=normalized_skill_dirs,
+        extra_plugin_roots=normalized_plugin_roots,
+    )
+    if api_client:
+        resolved_api_client = api_client
+    else:
+        resolved_api_client = _resolve_api_client_from_settings(settings)
+    mcp_manager = McpClientManager(resources.mcp_servers)
+    await mcp_manager.connect_all()
+    skill_registry = build_skill_registry(
+        cwd,
+        extra_skill_dirs=normalized_skill_dirs,
+        settings=settings,
+        plugin_skills=resources.skills,
+    )
+    tool_registry = create_default_tool_registry(mcp_manager)
+    # Register plugin-provided tools (already instantiated by the tools domain)
+    for tool in resources.tools:
+        tool_registry.register(tool)
+    provider = detect_provider(settings)
+    bridge_manager = get_bridge_manager()
+    app_state = AppStateStore(
+        AppState(
+            # Show the effective runtime model (after CLI/env/profile merges),
+            # not profile.last_model which may be stale.
+            model=settings.model,
+            permission_mode=settings.permission.mode.value,
+            theme=settings.theme,
+            cwd=cwd,
+            provider=provider.name,
+            auth_status=auth_status(settings),
+            base_url=settings.base_url or "",
+            vim_enabled=settings.vim_mode,
+            voice_enabled=settings.voice_mode,
+            voice_available=provider.voice_supported,
+            voice_reason=provider.voice_reason,
+            fast_mode=settings.fast_mode,
+            effort=settings.effort,
+            passes=settings.passes,
+            mcp_connected=sum(1 for status in mcp_manager.list_statuses() if status.state == "connected"),
+            mcp_failed=sum(1 for status in mcp_manager.list_statuses() if status.state == "failed"),
+            bridge_sessions=len(bridge_manager.list_sessions()),
+            output_style=settings.output_style,
+            keybindings=load_keybindings(),
+        )
+    )
+    hook_reloader = HookReloader(get_config_file_path())
+    hook_executor = HookExecutor(
+        hook_reloader.current_registry()
+        if api_client is None
+        else load_hook_registry_from_sources(settings, resources.plugin_hooks),
+        HookExecutionContext(
+            cwd=Path(cwd).resolve(),
+            api_client=resolved_api_client,
+            default_model=settings.model,
+        ),
+    )
+    engine_max_turns = settings.max_turns if (enforce_max_turns or max_turns is not None) else None
+    system_prompt_text = build_runtime_system_prompt(
+        settings,
+        cwd=cwd,
+        latest_user_prompt=prompt,
+        extra_skill_dirs=normalized_skill_dirs,
+        extra_plugin_roots=normalized_plugin_roots,
+        include_project_memory=include_project_memory,
+        skill_registry=skill_registry,
+    )
+    from uuid import uuid4
+
+    session_id = uuid4().hex[:12]
+
+    restored_metadata = {
+        "permission_mode": settings.permission.mode.value,
+        "read_file_state": [],
+        "invoked_skills": [],
+        "async_agent_state": [],
+        "async_agent_tasks": [],
+        "recent_work_log": [],
+        "recent_verified_work": [],
+        "task_focus_state": {
+            "goal": "",
+            "recent_goals": [],
+            "active_artifacts": [],
+            "verified_state": [],
+            "next_step": "",
+        },
+        "compact_checkpoints": [],
+    }
+    if isinstance(restore_tool_metadata, dict):
+        for key, value in restore_tool_metadata.items():
+            restored_metadata[key] = value
+
+    engine = QueryEngine(
+        api_client=resolved_api_client,
+        tool_registry=tool_registry,
+        permission_checker=PermissionChecker(settings.permission),
+        cwd=cwd,
+        model=settings.model,
+        system_prompt=system_prompt_text,
+        max_tokens=settings.max_tokens,
+        context_window_tokens=settings.context_window_tokens or settings.memory.context_window_tokens,
+        auto_compact_threshold_tokens=(
+            settings.auto_compact_threshold_tokens
+            or settings.memory.auto_compact_threshold_tokens
+        ),
+        max_turns=engine_max_turns,
+        permission_prompt=permission_prompt,
+        ask_user_prompt=ask_user_prompt,
+        hook_executor=hook_executor,
+        settings=settings,
+        tool_metadata={
+            "mcp_manager": mcp_manager,
+            "bridge_manager": bridge_manager,
+            "extra_skill_dirs": normalized_skill_dirs,
+            "extra_plugin_roots": normalized_plugin_roots,
+            "session_id": session_id,
+            "edit_approval_prompt": edit_approval_prompt,
+            "vision_model_config": _resolve_vision_config(settings),
+            "image_generation_config": _resolve_image_generation_config(settings),
+            **restored_metadata,
+        },
+    )
+    if autodream_context is not None:
+        engine.tool_metadata["autodream_context"] = autodream_context
+    # Restore messages from a saved session if provided
+    if restore_messages:
+        restored = sanitize_conversation_messages(
+            [ConversationMessage.model_validate(m) for m in restore_messages]
+        )
+        engine.load_messages(restored)
+
+    # Start Docker sandbox if configured
+    if settings.sandbox.enabled and settings.sandbox.backend == "docker":
+        from openharness.sandbox.session import start_docker_sandbox
+
+        await start_docker_sandbox(settings, session_id, Path(cwd))
+
+    return RuntimeBundleV2(
+        api_client=resolved_api_client,
+        cwd=cwd,
+        mcp_manager=mcp_manager,
+        tool_registry=tool_registry,
+        app_state=app_state,
+        hook_executor=hook_executor,
+        engine=engine,
+        commands=create_default_command_registry(
+            plugin_commands=resources.commands,
+            skill_registry=skill_registry,
+        ),
+        external_api_client=api_client is not None,
+        enforce_max_turns=enforce_max_turns or max_turns is not None,
+        session_id=session_id,
+        settings_overrides=settings_overrides,
+        session_backend=session_backend or DEFAULT_SESSION_BACKEND,
+        extra_skill_dirs=normalized_skill_dirs,
+        extra_plugin_roots=normalized_plugin_roots,
+        memory_backend=memory_backend,
+        include_project_memory=include_project_memory,
+        autodream_context=autodream_context,
+        resources=resources,
+        skill_registry=skill_registry,
+    )
+
+
 async def start_runtime(bundle: RuntimeBundle) -> None:
     """Run session start hooks."""
     await bundle.hook_executor.execute(
@@ -618,6 +875,32 @@ def refresh_runtime_client(bundle: RuntimeBundle) -> None:
     sync_app_state(bundle)
 
 
+def refresh_runtime_client_v2(bundle: RuntimeBundle) -> None:
+    """v2 variant of :func:`refresh_runtime_client`: injects the assembled skill registry."""
+    settings = bundle.current_settings()
+    if not bundle.external_api_client:
+        bundle.api_client = _resolve_api_client_from_settings(settings)
+        bundle.engine.set_api_client(bundle.api_client)
+        bundle.hook_executor.update_context(
+            api_client=bundle.api_client,
+            default_model=settings.model,
+        )
+    bundle.engine.set_model(settings.model)
+    bundle.engine.set_effort(settings.effort)
+    bundle.engine.set_permission_checker(PermissionChecker(settings.permission))
+    system_prompt = build_runtime_system_prompt(
+        settings,
+        cwd=bundle.cwd,
+        latest_user_prompt=_last_user_text(bundle.engine.messages),
+        extra_skill_dirs=bundle.extra_skill_dirs,
+        extra_plugin_roots=bundle.extra_plugin_roots,
+        include_project_memory=bundle.include_project_memory,
+        skill_registry=bundle.skill_registry,
+    )
+    bundle.engine.set_system_prompt(system_prompt)
+    sync_app_state(bundle)
+
+
 async def handle_line(
     bundle: RuntimeBundle,
     line: str,
@@ -629,9 +912,14 @@ async def handle_line(
 ) -> bool:
     """Handle one submitted line for either headless or TUI rendering."""
     if not bundle.external_api_client:
-        bundle.hook_executor.update_registry(
-            load_hook_registry(bundle.current_settings(), bundle.current_plugins())
-        )
+        if bundle.resources is not None:
+            bundle.hook_executor.update_registry(
+                load_hook_registry_from_sources(bundle.current_settings(), bundle.resources.plugin_hooks)
+            )
+        else:
+            bundle.hook_executor.update_registry(
+                load_hook_registry(bundle.current_settings(), bundle.current_plugins())
+            )
 
     command_context = CommandContext(
         engine=bundle.engine,
@@ -661,7 +949,10 @@ async def handle_line(
             bundle.session_id = result.resumed_session_id
             bundle.engine.tool_metadata["session_id"] = result.resumed_session_id
         if result.refresh_runtime:
-            refresh_runtime_client(bundle)
+            if bundle.resources is not None:
+                refresh_runtime_client_v2(bundle)
+            else:
+                refresh_runtime_client(bundle)
         await _render_command_result(result, print_system, clear_output, render_event)
         if result.submit_prompt is not None:
             original_model = bundle.engine.model
@@ -676,6 +967,7 @@ async def handle_line(
                 extra_skill_dirs=bundle.extra_skill_dirs,
                 extra_plugin_roots=bundle.extra_plugin_roots,
                 include_project_memory=bundle.include_project_memory,
+                skill_registry=bundle.skill_registry,
             )
             bundle.engine.set_system_prompt(system_prompt)
             try:
@@ -709,6 +1001,7 @@ async def handle_line(
                 extra_skill_dirs=bundle.extra_skill_dirs,
                 extra_plugin_roots=bundle.extra_plugin_roots,
                 include_project_memory=bundle.include_project_memory,
+                skill_registry=bundle.skill_registry,
             )
             bundle.engine.set_system_prompt(system_prompt)
             turns = result.continue_turns if result.continue_turns is not None else bundle.engine.max_turns
@@ -743,6 +1036,7 @@ async def handle_line(
         extra_skill_dirs=bundle.extra_skill_dirs,
         extra_plugin_roots=bundle.extra_plugin_roots,
         include_project_memory=bundle.include_project_memory,
+        skill_registry=bundle.skill_registry,
     )
     bundle.engine.set_system_prompt(system_prompt)
     try:
@@ -800,3 +1094,14 @@ async def _render_command_result(
                 await render_event(AssistantTurnComplete(message=msg, usage=UsageSnapshot()))
     if result.message and not result.replay_messages:
         await print_system(result.message)
+
+
+# ---------------------------------------------------------------------------
+# Public entry-point switch: ``build_runtime`` binds to the legacy (baseline)
+# implementation by default; when the user sets OPENHARNESS_RESOURCE_V2, the
+# public name binds to the v2 resource-chain implementation instead. Binding
+# happens at import time (process-level switch); callers are unaffected.
+# ---------------------------------------------------------------------------
+
+if v2_enabled():  # noqa: E402
+    build_runtime = build_runtime_v2  # noqa: F811

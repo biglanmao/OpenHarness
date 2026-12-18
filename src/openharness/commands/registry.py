@@ -89,6 +89,7 @@ from openharness.services.session_memory import (
 )
 from openharness.services.session_backend import DEFAULT_SESSION_BACKEND, SessionBackend
 from openharness.skills import load_skill_registry
+from openharness.skills.registry import SkillRegistry
 from openharness.skills.types import SkillDefinition
 from openharness.tasks import get_task_manager
 from openharness.plugins.types import PluginCommandDefinition
@@ -443,8 +444,79 @@ def _register_user_invocable_skill_commands(registry: CommandRegistry) -> None:
         )
 
 
+def _register_user_invocable_skill_commands_v2(
+    registry: CommandRegistry,
+    skill_registry: SkillRegistry | None = None,
+) -> None:
+    """v2 variant: derive slash commands from the injected skill registry."""
+
+    for skill in (skill_registry or load_skill_registry()).list_skills():
+        if not skill.user_invocable:
+            continue
+        command_name = _skill_command_name(skill)
+        if not _is_valid_skill_command_name(command_name):
+            continue
+        if registry.lookup(f"/{command_name}") is not None:
+            continue
+        registry.register(
+            _make_skill_slash_command(command_name, f"Invoke the {command_name} skill")
+        )
+
+
+async def _reload_plugins_handler_v2(_: str, context: CommandContext) -> CommandResult:
+    """v2 variant: list discovered plugin manifests via the plugin discovery layer."""
+    from openharness.plugins.discovery import discover_plugin_manifests
+
+    settings = load_settings()
+    entries = discover_plugin_manifests(
+        settings, context.cwd, extra_roots=context.extra_plugin_roots
+    )
+    manifests = [(manifest.name, enabled) for manifest, _path, enabled in entries]
+    if not manifests:
+        return CommandResult(message="No plugins discovered.")
+    lines = ["Reloaded plugins:"]
+    for name, enabled in manifests:
+        state = "enabled" if enabled else "disabled"
+        lines.append(f"- {name} [{state}]")
+    return CommandResult(message="\n".join(lines))
+
+
+async def _plugin_handler_v2(args: str, context: CommandContext) -> CommandResult:
+    """v2 variant: /plugin management via the plugin discovery layer."""
+    from openharness.plugins.discovery import discover_plugin_manifests
+
+    settings = load_settings()
+    tokens = args.split()
+    if not tokens or tokens[0] == "list":
+        return CommandResult(message=context.plugin_summary or "No plugins discovered.")
+    if tokens[0] == "enable" and len(tokens) == 2:
+        settings.enabled_plugins[tokens[1]] = True
+        save_settings(settings)
+        return CommandResult(message=f"Enabled plugin '{tokens[1]}'. Restart session to reload.")
+    if tokens[0] == "disable" and len(tokens) == 2:
+        settings.enabled_plugins[tokens[1]] = False
+        save_settings(settings)
+        return CommandResult(message=f"Disabled plugin '{tokens[1]}'. Restart session to reload.")
+    if tokens[0] == "install" and len(tokens) == 2:
+        path = install_plugin_from_path(tokens[1])
+        return CommandResult(message=f"Installed plugin to {path}")
+    if tokens[0] == "uninstall" and len(tokens) == 2:
+        try:
+            removed = uninstall_plugin(tokens[1])
+        except ValueError:
+            return CommandResult(message=f"Invalid plugin name '{tokens[1]}'")
+        if removed:
+            return CommandResult(message=f"Uninstalled plugin '{tokens[1]}'")
+        return CommandResult(message=f"Plugin '{tokens[1]}' not found")
+    if discover_plugin_manifests(settings, context.cwd, extra_roots=context.extra_plugin_roots):
+        return CommandResult(message=context.plugin_summary)
+    return CommandResult(message="Usage: /plugin [list|enable NAME|disable NAME|install PATH|uninstall NAME]")
+
+
 def create_default_command_registry(
     plugin_commands: Iterable[PluginCommandDefinition] | None = None,
+    *,
+    skill_registry: SkillRegistry | None = None,
 ) -> CommandRegistry:
     """Create the built-in command registry."""
     registry = CommandRegistry()
@@ -2392,7 +2464,7 @@ def create_default_command_registry(
     registry.register(SlashCommand("feedback", "Save CLI feedback to the local feedback log", _feedback_handler))
     registry.register(SlashCommand("onboarding", "Show the quickstart guide", _onboarding_handler))
     registry.register(SlashCommand("skills", "List or show available skills", _skills_handler))
-    _register_user_invocable_skill_commands(registry)
+    _register_skill_commands(registry, skill_registry)
     registry.register(
         SlashCommand(
             "config",
@@ -2415,7 +2487,7 @@ def create_default_command_registry(
         SlashCommand(
             "plugin",
             "Manage plugins",
-            _plugin_handler,
+            _PLUGIN_HANDLER or _plugin_handler,
             remote_invocable=False,
             remote_admin_opt_in=True,
         )
@@ -2424,7 +2496,7 @@ def create_default_command_registry(
         SlashCommand(
             "reload-plugins",
             "Reload plugin discovery for this workspace",
-            _reload_plugins_handler,
+            _RELOAD_PLUGINS_HANDLER or _reload_plugins_handler,
             remote_invocable=False,
             remote_admin_opt_in=True,
         )
@@ -2784,3 +2856,30 @@ def _resolve_memory_candidate(memory_dir: Path, candidate: str) -> tuple[Path | 
     except ValueError:
         return None, True
     return resolved, False
+
+# ---------------------------------------------------------------------------
+# Module-level switch (import-time binding, process-level): when the user sets
+# OPENHARNESS_RESOURCE_V2, /plugin and /reload-plugins use the module-level v2
+# handlers and skill slash commands derive from the injected skill registry.
+# ---------------------------------------------------------------------------
+
+_RESOURCE_V2_ENABLED = os.environ.get("OPENHARNESS_RESOURCE_V2", "").strip().lower() in {"1", "true", "yes"}
+
+if _RESOURCE_V2_ENABLED:
+    _RELOAD_PLUGINS_HANDLER = _reload_plugins_handler_v2
+    _PLUGIN_HANDLER = _plugin_handler_v2
+
+    def _register_skill_commands(
+        registry: CommandRegistry,
+        skill_registry: SkillRegistry | None = None,
+    ) -> None:
+        _register_user_invocable_skill_commands_v2(registry, skill_registry)
+else:
+    _RELOAD_PLUGINS_HANDLER = None
+    _PLUGIN_HANDLER = None
+
+    def _register_skill_commands(
+        registry: CommandRegistry,
+        skill_registry: SkillRegistry | None = None,
+    ) -> None:
+        _register_user_invocable_skill_commands(registry)

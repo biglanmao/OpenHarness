@@ -8,6 +8,7 @@ from typing import Iterable
 
 from openharness.config.paths import get_config_dir
 from openharness.config.settings import load_settings
+from openharness.plugins.fields import register_plugin_field
 from openharness.skills._frontmatter import (
     optional_frontmatter_str,
     parse_bool_frontmatter,
@@ -78,6 +79,41 @@ def load_skill_registry(
                 continue
             for skill in plugin.skills:
                 registry.register(skill)
+    return registry
+
+
+def build_skill_registry(
+    cwd: str | Path | None = None,
+    *,
+    extra_skill_dirs: Iterable[str | Path] | None = None,
+    settings=None,
+    plugin_skills: Iterable[SkillDefinition] | None = None,
+) -> SkillRegistry:
+    """Assemble a SkillRegistry from non-plugin sources plus pre-loaded plugin skills.
+
+    New loading path (framework refactor): plugin skills come from the resource
+    set (``RuntimeResources.skills`` / ``load_skills_from_plugins``); this
+    builder performs no plugin discovery or legacy plugin loading.
+    """
+    registry = SkillRegistry()
+    for skill in get_bundled_skills():
+        registry.register(skill)
+    for skill in load_user_skills():
+        registry.register(skill)
+    for skill in load_skills_from_dirs(extra_skill_dirs, source="user"):
+        registry.register(skill)
+
+    resolved_settings = settings or load_settings()
+    if cwd is not None and getattr(resolved_settings, "allow_project_skills", True):
+        project_dirs = discover_project_skill_dirs(
+            cwd,
+            getattr(resolved_settings, "project_skill_dirs", list(_DEFAULT_PROJECT_SKILL_DIRS)),
+        )
+        for skill in load_skills_from_dirs(project_dirs, source="project", create_missing=False):
+            registry.register(skill)
+
+    for skill in plugin_skills or ():
+        registry.register(skill)
     return registry
 
 
@@ -233,3 +269,113 @@ def _parse_skill_metadata(default_name: str, content: str) -> dict:
         "model": optional_frontmatter_str(frontmatter.get("model")),
         "argument_hint": optional_frontmatter_str(frontmatter.get("argument-hint")),
     }
+
+
+def load_plugin_skills_dir(path: Path, *, source: str = "plugin") -> list[SkillDefinition]:
+    """Load plugin skills using Claude Code's directory SKILL.md layout.
+
+    Faithful port of the legacy ``plugins.loader._load_plugin_skills``: a
+    direct ``SKILL.md`` at the plugin root yields one skill; otherwise child
+    directories each containing ``SKILL.md`` are loaded.
+    """
+    if not path.exists():
+        return []
+    skills: list[SkillDefinition] = []
+    direct_skill = path / "SKILL.md"
+    if direct_skill.exists():
+        content = direct_skill.read_text(encoding="utf-8")
+        metadata = _parse_skill_metadata(path.name, content)
+        name = metadata["name"]
+        description = metadata["description"]
+        display_name = name if name != path.name else None
+        skills.append(
+            SkillDefinition(
+                name=name,
+                description=description,
+                content=content,
+                source=source,
+                path=str(direct_skill),
+                base_dir=str(path),
+                command_name=path.name,
+                display_name=display_name,
+                user_invocable=metadata["user_invocable"],
+                disable_model_invocation=metadata["disable_model_invocation"],
+                model=metadata["model"],
+                argument_hint=metadata["argument_hint"],
+            )
+        )
+        return skills
+    for child in sorted(path.iterdir()):
+        if not child.is_dir():
+            continue
+        skill_path = child / "SKILL.md"
+        if not skill_path.exists():
+            continue
+        content = skill_path.read_text(encoding="utf-8")
+        metadata = _parse_skill_metadata(child.name, content)
+        name = metadata["name"]
+        description = metadata["description"]
+        display_name = name if name != child.name else None
+        skills.append(
+            SkillDefinition(
+                name=name,
+                description=description,
+                content=content,
+                source=source,
+                path=str(skill_path),
+                base_dir=str(child),
+                command_name=child.name,
+                display_name=display_name,
+                user_invocable=metadata["user_invocable"],
+                disable_model_invocation=metadata["disable_model_invocation"],
+                model=metadata["model"],
+                argument_hint=metadata["argument_hint"],
+            )
+        )
+    return skills
+
+
+# ---------------------------------------------------------------------------
+# Plugin manifest field owned by the skills domain (registered on import)
+# ---------------------------------------------------------------------------
+
+
+def _skills_dir_field_slots(value, ctx):
+    return {"skills": ctx.resolve_paths(value)}
+
+
+register_plugin_field("skills_dir", default="skills", slots=_skills_dir_field_slots)
+
+
+# ---------------------------------------------------------------------------
+# Unified skills entry (dirs and/or plugin manifests)
+# ---------------------------------------------------------------------------
+
+
+def load_skills_from_plugins(plugins) -> list[SkillDefinition]:
+    """Load skills contributed by plugin manifests (absolute slot paths)."""
+    skills: list[SkillDefinition] = []
+    for manifest in plugins or ():
+        source = f"plugin:{manifest.name}"
+        slots = getattr(manifest, "slots", None) or {}
+        for skills_dir in slots.get("skills", []) or []:
+            skills.extend(load_plugin_skills_dir(Path(str(skills_dir)), source=source))
+    return skills
+
+
+def load_skills(
+    dirs=None,
+    plugins=None,
+    *,
+    source: str = "user",
+    create_missing: bool = True,
+) -> list[SkillDefinition]:
+    """Load skills from directories and/or plugin manifests."""
+    skills: list[SkillDefinition] = []
+    if dirs:
+        if isinstance(dirs, (str, Path)):
+            dirs = [dirs]
+        skills.extend(load_skills_from_dirs(dirs, source=source, create_missing=create_missing))
+    if plugins:
+        skills.extend(load_skills_from_plugins(plugins))
+    return skills

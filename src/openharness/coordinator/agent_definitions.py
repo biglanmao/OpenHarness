@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import os
 from pathlib import Path
 from typing import Any, Literal
 
@@ -10,6 +11,7 @@ import yaml
 from pydantic import BaseModel, Field
 
 from openharness.config.paths import get_config_dir
+from openharness.plugins.fields import register_plugin_field
 
 logger = logging.getLogger(__name__)
 
@@ -691,7 +693,6 @@ def _parse_positive_int(raw: Any) -> int | None:
     except (TypeError, ValueError):
         return None
 
-
 def load_agents_dir(directory: Path) -> list[AgentDefinition]:
     """Load agent definitions from .md files in *directory*.
 
@@ -945,6 +946,29 @@ def get_all_agent_definitions() -> list[AgentDefinition]:
     return list(agent_map.values())
 
 
+def build_agent_definition_lookup(plugin_agents=None):
+    """Build an agent lookup from built-in + user + pre-loaded plugin agents.
+
+    New loading path (framework refactor): plugin agents come from the resource
+    set (``RuntimeResources.agents``); no plugin discovery or legacy loading
+    happens here. Returns a ``name -> AgentDefinition | None`` callable for
+    injection into ``AgentTool``.
+    """
+    agent_map: dict[str, AgentDefinition] = {}
+    for agent in get_builtin_agent_definitions():
+        agent_map[agent.name] = agent
+    for agent in load_agents_dir(_get_user_agents_dir()):
+        agent_map[agent.name] = agent
+    for agent_def in plugin_agents or ():
+        if isinstance(agent_def, AgentDefinition):
+            agent_map[agent_def.name] = agent_def
+
+    def _lookup(name: str) -> AgentDefinition | None:
+        return agent_map.get(name)
+
+    return _lookup
+
+
 def get_agent_definition(name: str) -> AgentDefinition | None:
     """Return the agent definition for *name*, or ``None`` if not found."""
     for agent in get_all_agent_definitions():
@@ -973,3 +997,274 @@ def filter_agents_by_mcp_requirements(
 ) -> list[AgentDefinition]:
     """Return only agents whose required MCP servers are available."""
     return [a for a in agents if has_required_mcp_servers(a, available_servers)]
+
+
+# ---------------------------------------------------------------------------
+# Plugin-layout agent loading (framework refactor phase 1)
+#
+# Faithful port of the legacy ``plugins.loader._load_plugin_agents`` and its
+# helpers. Parsing semantics are intentionally identical to the legacy
+# implementation; only module location, naming, and parameters changed
+# (``plugin_name``/``source`` are explicit, ``agents_spec`` replaces the
+# manifest field).
+# ---------------------------------------------------------------------------
+
+
+def _walk_agent_markdown(
+    root: Path,
+    *,
+    stop_at_skill_dir: bool,
+) -> list[Path]:
+    if not root.exists():
+        return []
+    files: list[Path] = []
+    for current_root, dirnames, filenames in os.walk(root, followlinks=True):
+        current = Path(current_root)
+        skill_file = current / "SKILL.md"
+        if stop_at_skill_dir and skill_file.exists():
+            files.append(skill_file)
+            dirnames[:] = []
+            continue
+        for filename in sorted(filenames):
+            if filename.lower().endswith(".md"):
+                files.append(current / filename)
+    return sorted(files)
+
+
+def _coerce_agent_path_list(raw: Any) -> list[str]:
+    if raw is None:
+        return []
+    if isinstance(raw, str):
+        return [raw]
+    if isinstance(raw, list):
+        return [str(item) for item in raw]
+    return []
+
+
+def load_plugin_agents(
+    plugin_root: Path,
+    *,
+    plugin_name: str,
+    agents_spec: Any = None,
+    default_dir: str = "agents",
+    source: str = "plugin",
+) -> list[AgentDefinition]:
+    """Load agent definitions contributed by one plugin.
+
+    Faithful port of the legacy ``_load_plugin_agents``: the default agents
+    directory is loaded first, then ``agents_spec`` (the manifest's ``agents``
+    field: str | list) is applied with the same semantics.
+    """
+    agents: list[AgentDefinition] = []
+    seen: set[Path] = set()
+    default_agents_dir = plugin_root / default_dir
+    agents.extend(
+        _load_plugin_agents_from_directory(
+            default_agents_dir,
+            plugin_name=plugin_name,
+            source=source,
+            seen=seen,
+        )
+    )
+    for raw_path in _coerce_agent_path_list(agents_spec):
+        agent_path = (plugin_root / raw_path).resolve()
+        if agent_path.is_dir():
+            agents.extend(
+                _load_plugin_agents_from_directory(
+                    agent_path,
+                    plugin_name=plugin_name,
+                    source=source,
+                    seen=seen,
+                )
+            )
+        elif agent_path.is_file() and agent_path.suffix.lower() == ".md":
+            agent = _load_single_plugin_agent_file(
+                agent_path,
+                plugin_name=plugin_name,
+                namespace=(),
+                seen=seen,
+                source=source,
+            )
+            if agent is not None:
+                agents.append(agent)
+    return agents
+
+
+def _load_plugin_agents_from_directory(
+    directory: Path,
+    *,
+    plugin_name: str,
+    source: str,
+    seen: set[Path],
+) -> list[AgentDefinition]:
+    if not directory.exists():
+        return []
+    agents: list[AgentDefinition] = []
+    for file_path in _walk_agent_markdown(directory, stop_at_skill_dir=False):
+        namespace = file_path.relative_to(directory).parts[:-1]
+        agent = _load_single_plugin_agent_file(
+            file_path,
+            plugin_name=plugin_name,
+            namespace=namespace,
+            seen=seen,
+            source=source,
+        )
+        if agent is not None:
+            agents.append(agent)
+    return agents
+
+
+def _load_single_plugin_agent_file(
+    file_path: Path,
+    *,
+    plugin_name: str,
+    namespace: tuple[str, ...],
+    seen: set[Path],
+    source: str,
+) -> AgentDefinition | None:
+    if not file_path.exists():
+        return None
+    resolved = file_path.resolve()
+    if resolved in seen:
+        return None
+    seen.add(resolved)
+    content = file_path.read_text(encoding="utf-8")
+    frontmatter, body = _parse_agent_frontmatter(content)
+
+    base_agent_name = str(frontmatter.get("name", "")).strip() or file_path.stem
+    agent_name = ":".join([plugin_name, *namespace, base_agent_name])
+    description = str(frontmatter.get("description", "")).strip() or f"Agent from {plugin_name} plugin"
+    description = description.replace("\\n", "\n")
+
+    tools = _parse_str_list(frontmatter.get("tools"))
+    disallowed_raw = frontmatter.get("disallowedTools", frontmatter.get("disallowed_tools"))
+    disallowed_tools = _parse_str_list(disallowed_raw)
+
+    model_raw = frontmatter.get("model")
+    model: str | None = None
+    if isinstance(model_raw, str) and model_raw.strip():
+        trimmed = model_raw.strip()
+        model = "inherit" if trimmed.lower() == "inherit" else trimmed
+
+    effort_raw = frontmatter.get("effort")
+    effort: str | int | None = None
+    if effort_raw is not None:
+        if isinstance(effort_raw, int):
+            effort = effort_raw if effort_raw > 0 else None
+        elif isinstance(effort_raw, str) and effort_raw in EFFORT_LEVELS:
+            effort = effort_raw
+
+    background_raw = frontmatter.get("background")
+    background = background_raw is True or background_raw == "true"
+    skills = _parse_str_list(frontmatter.get("skills")) or []
+
+    color_raw = frontmatter.get("color")
+    color = color_raw if isinstance(color_raw, str) and color_raw in AGENT_COLORS else None
+
+    memory_raw = frontmatter.get("memory")
+    memory = memory_raw if isinstance(memory_raw, str) and memory_raw in MEMORY_SCOPES else None
+
+    isolation_raw = frontmatter.get("isolation")
+    isolation = isolation_raw if isinstance(isolation_raw, str) and isolation_raw in ISOLATION_MODES else None
+
+    max_turns_raw = frontmatter.get("maxTurns", frontmatter.get("max_turns"))
+    max_turns = _parse_positive_int(max_turns_raw)
+
+    permission_raw = frontmatter.get("permissionMode", frontmatter.get("permission_mode"))
+    permission_mode = (
+        permission_raw if isinstance(permission_raw, str) and permission_raw in PERMISSION_MODES else None
+    )
+
+    initial_prompt_raw = frontmatter.get("initialPrompt", frontmatter.get("initial_prompt"))
+    initial_prompt = initial_prompt_raw.strip() if isinstance(initial_prompt_raw, str) and initial_prompt_raw.strip() else None
+
+    critical_raw = frontmatter.get("criticalSystemReminder", frontmatter.get("critical_system_reminder"))
+    critical_system_reminder = critical_raw.strip() if isinstance(critical_raw, str) and critical_raw.strip() else None
+
+    required_mcp_servers = _parse_str_list(
+        frontmatter.get("requiredMcpServers", frontmatter.get("required_mcp_servers"))
+    )
+
+    permissions: list[str] = []
+    raw_permissions = frontmatter.get("permissions", "")
+    if raw_permissions:
+        permissions = [p.strip() for p in str(raw_permissions).split(",") if p.strip()]
+
+    return AgentDefinition(
+        name=agent_name,
+        description=description,
+        system_prompt=body or None,
+        tools=tools,
+        disallowed_tools=disallowed_tools,
+        model=model,
+        effort=effort,
+        permission_mode=permission_mode,
+        max_turns=max_turns,
+        skills=skills,
+        mcp_servers=None,
+        hooks=None,
+        color=color,
+        background=background,
+        initial_prompt=initial_prompt,
+        memory=memory,
+        isolation=isolation,
+        omit_claude_md=False,
+        critical_system_reminder=critical_system_reminder,
+        required_mcp_servers=required_mcp_servers,
+        permissions=permissions,
+        filename=base_agent_name,
+        base_dir=str(file_path.parent),
+        subagent_type=str(frontmatter.get("subagent_type", agent_name)),
+        source=source,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Plugin manifest field owned by the agents domain (registered on import)
+# ---------------------------------------------------------------------------
+
+
+def _agents_field_slots(value, ctx):
+    if isinstance(value, dict):
+        return {"agents": value}
+    return {"agents": ctx.resolve_paths(value)}
+
+
+register_plugin_field("agents", default=None, slots=_agents_field_slots)
+
+
+# ---------------------------------------------------------------------------
+# Unified agents entry (dirs and/or plugin manifests)
+# ---------------------------------------------------------------------------
+
+
+def load_agents_from_plugins(plugins) -> list[AgentDefinition]:
+    """Load agent definitions contributed by plugin manifests."""
+    agents: list[AgentDefinition] = []
+    for manifest in plugins or ():
+        plugin_root = getattr(manifest, "plugin_root", None)
+        if plugin_root is None:
+            continue
+        slots = getattr(manifest, "slots", None) or {}
+        agents.extend(
+            load_plugin_agents(
+                Path(str(plugin_root)),
+                plugin_name=manifest.name,
+                agents_spec=slots.get("agents", []),
+                source="plugin",
+            )
+        )
+    return agents
+
+
+def load_agents(dirs=None, plugins=None) -> list[AgentDefinition]:
+    """Unified agents entry: directories and/or plugin manifests."""
+    agents: list[AgentDefinition] = []
+    if dirs:
+        if isinstance(dirs, (str, Path)):
+            dirs = [dirs]
+        for directory in dirs:
+            agents.extend(load_agents_dir(Path(str(directory))))
+    if plugins:
+        agents.extend(load_agents_from_plugins(plugins))
+    return agents
