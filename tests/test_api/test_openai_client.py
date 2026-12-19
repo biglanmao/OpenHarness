@@ -19,6 +19,7 @@ from openharness.api.openai_client import (
     _extract_tool_extra_content,
     _normalize_openai_base_url,
     _parse_assistant_response,
+    _reasoning_effort_param_for_model,
     _strip_think_blocks,
     _token_limit_param_for_model,
 )
@@ -222,6 +223,30 @@ class TestTokenLimitParams:
         assert _token_limit_param_for_model("gpt-4o", 4096) == {"max_tokens": 4096}
 
 
+class TestReasoningEffortParams:
+    def test_gpt5_passes_reasoning_effort(self):
+        assert _reasoning_effort_param_for_model("gpt-5.4", "high") == {"reasoning_effort": "high"}
+
+    def test_o_series_passes_all_documented_values(self):
+        for effort in ("none", "minimal", "low", "medium", "high", "xhigh", "max"):
+            assert _reasoning_effort_param_for_model("o3", effort) == {"reasoning_effort": effort}
+
+    def test_provider_prefixed_reasoning_model(self):
+        assert _reasoning_effort_param_for_model("openai/gpt-5.4", "Medium") == {
+            "reasoning_effort": "medium"
+        }
+
+    def test_non_reasoning_model_omits_reasoning_effort(self):
+        assert _reasoning_effort_param_for_model("gpt-4o", "high") == {}
+
+    def test_missing_or_unknown_effort_omits_param(self):
+        assert _reasoning_effort_param_for_model("gpt-5.4", None) == {}
+        assert _reasoning_effort_param_for_model("gpt-5.4", "ultra") == {}
+
+
+
+
+
 class _FakeUsage:
     prompt_tokens = 11
     completion_tokens = 7
@@ -362,6 +387,79 @@ class TestStreamMessageTokenParams:
         assert fake_sdk.chat.completions.last_kwargs is not None
         assert "max_tokens" in fake_sdk.chat.completions.last_kwargs
         assert "max_completion_tokens" not in fake_sdk.chat.completions.last_kwargs
+
+    @pytest.mark.asyncio
+    async def test_gpt5_stream_passes_reasoning_effort(self):
+        client = OpenAICompatibleClient(api_key="test-key")
+        fake_sdk = _FakeOpenAIClient()
+        client._client = fake_sdk
+
+        request = ApiMessageRequest(
+            model="gpt-5.4",
+            messages=[ConversationMessage.from_user_text("Explain the codebase")],
+            effort="xhigh",
+        )
+
+        events = [event async for event in client.stream_message(request)]
+
+        assert events
+        assert fake_sdk.chat.completions.last_kwargs is not None
+        assert fake_sdk.chat.completions.last_kwargs["reasoning_effort"] == "xhigh"
+
+    @pytest.mark.asyncio
+    async def test_gpt4o_stream_omits_reasoning_effort(self):
+        client = OpenAICompatibleClient(api_key="test-key")
+        fake_sdk = _FakeOpenAIClient()
+        client._client = fake_sdk
+
+        request = ApiMessageRequest(
+            model="gpt-4o",
+            messages=[ConversationMessage.from_user_text("Explain the codebase")],
+            effort="high",
+        )
+
+        events = [event async for event in client.stream_message(request)]
+
+        assert events
+        assert fake_sdk.chat.completions.last_kwargs is not None
+        assert "reasoning_effort" not in fake_sdk.chat.completions.last_kwargs
+
+    @pytest.mark.asyncio
+    async def test_reasoning_model_passes_all_documented_effort_values(self):
+        for effort in ("none", "minimal", "low", "medium", "high", "xhigh", "max"):
+            client = OpenAICompatibleClient(api_key="test-key")
+            fake_sdk = _FakeOpenAIClient()
+            client._client = fake_sdk
+
+            request = ApiMessageRequest(
+                model="o3",
+                messages=[ConversationMessage.from_user_text("hi")],
+                effort=effort,
+            )
+
+            events = [event async for event in client.stream_message(request)]
+
+            assert events
+            assert fake_sdk.chat.completions.last_kwargs is not None
+            assert fake_sdk.chat.completions.last_kwargs["reasoning_effort"] == effort
+
+    @pytest.mark.asyncio
+    async def test_unknown_effort_is_omitted(self):
+        client = OpenAICompatibleClient(api_key="test-key")
+        fake_sdk = _FakeOpenAIClient()
+        client._client = fake_sdk
+
+        request = ApiMessageRequest(
+            model="gpt-5.4",
+            messages=[ConversationMessage.from_user_text("hi")],
+            effort="ultra",
+        )
+
+        events = [event async for event in client.stream_message(request)]
+
+        assert events
+        assert fake_sdk.chat.completions.last_kwargs is not None
+        assert "reasoning_effort" not in fake_sdk.chat.completions.last_kwargs
 
 
 class TestStripThinkBlocks:

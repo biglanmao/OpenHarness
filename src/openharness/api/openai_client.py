@@ -41,6 +41,8 @@ MAX_RETRIES = 3
 BASE_DELAY = 1.0
 MAX_DELAY = 30.0
 _MAX_COMPLETION_TOKEN_MODEL_PREFIXES = ("gpt-5", "o1", "o3", "o4")
+_REASONING_EFFORT_MODEL_PREFIXES = ("gpt-5", "o1", "o3", "o4")
+_REASONING_EFFORT_VALUES = {"none", "minimal", "low", "medium", "high", "xhigh", "max"}
 
 
 def _token_limit_param_for_model(model: str, max_tokens: int) -> dict[str, int]:
@@ -55,6 +57,18 @@ def _token_limit_param_for_model(model: str, max_tokens: int) -> dict[str, int]:
     if normalized.startswith(_MAX_COMPLETION_TOKEN_MODEL_PREFIXES):
         return {"max_completion_tokens": max_tokens}
     return {"max_tokens": max_tokens}
+
+
+def _reasoning_effort_param_for_model(model: str, effort: str | None) -> dict[str, str]:
+    value = (effort or "").strip().lower()
+    if value not in _REASONING_EFFORT_VALUES:
+        return {}
+    normalized = model.strip().lower()
+    if "/" in normalized:
+        normalized = normalized.rsplit("/", 1)[-1]
+    if not normalized.startswith(_REASONING_EFFORT_MODEL_PREFIXES):
+        return {}
+    return {"reasoning_effort": value}
 
 
 def _convert_tools_to_openai(tools: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -344,6 +358,7 @@ class OpenAICompatibleClient:
             "stream_options": {"include_usage": True},
         }
         params.update(_token_limit_param_for_model(request.model, request.max_tokens))
+        params.update(_reasoning_effort_param_for_model(request.model, request.effort))
         if openai_tools:
             params["tools"] = openai_tools
             # Some providers (Kimi) error on empty reasoning_content in
