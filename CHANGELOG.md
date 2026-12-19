@@ -16,6 +16,9 @@ The format is based on Keep a Changelog, and this project currently tracks chang
 
 ### Fixed
 
+- OpenAI-compatible requests now pass `reasoning_effort` for reasoning model families (`gpt-5*`, `o1*`, `o3*`, `o4*`), so `/effort` and `--effort` take effect with OpenAI Chat Completions.
+- Runtime system prompt assembly once again defaults `include_plugin_tools` to `False`, so it no longer imports plugin tool modules; this restores the optimization from `68fe662` that was accidentally reverted during the resource-loading refactor.
+- Coordinator context now lists available agents (built-in, user, and plugin) and tells the coordinator to choose `subagent_type` from that list instead of hard-coding `worker`.
 - MiniMax model IDs now omit trailing context-window labels such as `[1M]` when sent to the API.
 - Gemini tool-call signatures survive session snapshots and are replayed with the original tool calls.
 - The skills prompt includes a concrete `skill` tool invocation.
