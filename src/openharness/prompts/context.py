@@ -118,7 +118,7 @@ def build_runtime_system_prompt(
     extra_skill_dirs: Iterable[str | Path] | None = None,
     extra_plugin_roots: Iterable[str | Path] | None = None,
     include_project_memory: bool = True,
-    include_plugin_tools: bool = True,
+    include_plugin_tools: bool = False,
     skill_registry: SkillRegistry | None = None,
 ) -> str:
     """Build the runtime system prompt with project instructions and memory."""
