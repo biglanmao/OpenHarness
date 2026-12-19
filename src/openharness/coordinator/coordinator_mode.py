@@ -218,6 +218,16 @@ def get_coordinator_tools() -> list[str]:
     return [_AGENT_TOOL_NAME, _SEND_MESSAGE_TOOL_NAME, _TASK_STOP_TOOL_NAME]
 
 
+def _format_available_agents(agent_definitions) -> str:
+    lines = ["Available agents (use the name as subagent_type):"]
+    for agent in agent_definitions:
+        description = " ".join((agent.description or "").split())
+        if len(description) > 240:
+            description = description[:237].rstrip() + "..."
+        lines.append(f"- {agent.name}: {description}")
+    return "\n".join(lines)
+
+
 def get_coordinator_user_context(
     mcp_clients: list[dict[str, str]] | None = None,
     scratchpad_dir: Optional[str] = None,
@@ -234,6 +244,12 @@ def get_coordinator_user_context(
         f"Workers spawned via the {_AGENT_TOOL_NAME} tool have access to these tools: "
         f"{worker_tools_str}"
     )
+
+    from openharness.coordinator.agent_definitions import get_all_agent_definitions
+
+    agent_definitions = get_all_agent_definitions()
+    if agent_definitions:
+        content += "\n\n" + _format_available_agents(agent_definitions)
 
     if mcp_clients:
         server_names = ", ".join(c["name"] for c in mcp_clients)
@@ -343,7 +359,7 @@ You:
 
 ## 3. Workers
 
-When calling {_AGENT_TOOL_NAME}, use subagent_type `worker`. Workers execute tasks autonomously — especially research, implementation, or verification.
+When calling {_AGENT_TOOL_NAME}, choose a subagent_type from the Available agents list provided in your runtime context. Default to `worker` for implementation; use `Explore` for read-only codebase search, `Plan` for implementation planning, `verification` for verification, and `general-purpose` for general multi-step research. Workers execute tasks autonomously — especially research, implementation, or verification.
 
 {worker_capabilities}
 

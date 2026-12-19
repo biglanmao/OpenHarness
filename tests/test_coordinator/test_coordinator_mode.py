@@ -8,6 +8,7 @@ from openharness.coordinator.coordinator_mode import (
     TaskNotification,
     WorkerConfig,
     format_task_notification,
+    get_coordinator_system_prompt,
     get_coordinator_tools,
     get_coordinator_user_context,
     is_coordinator_mode,
@@ -172,6 +173,24 @@ def test_coordinator_user_context_with_scratchpad(monkeypatch):
     monkeypatch.setenv("CLAUDE_CODE_COORDINATOR_MODE", "1")
     ctx = get_coordinator_user_context(scratchpad_dir="/tmp/scratch")
     assert "/tmp/scratch" in ctx["workerToolsContext"]
+
+
+def test_coordinator_user_context_lists_available_agents(monkeypatch, tmp_path):
+    monkeypatch.setenv("OPENHARNESS_DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setenv("CLAUDE_CODE_COORDINATOR_MODE", "1")
+    ctx = get_coordinator_user_context()
+    content = ctx["workerToolsContext"]
+    assert "Available agents (use the name as subagent_type):" in content
+    assert "- Explore:" in content
+    assert "- Plan:" in content
+    assert "- worker:" in content
+    assert "- verification:" in content
+
+
+def test_coordinator_system_prompt_points_to_available_agents():
+    prompt = get_coordinator_system_prompt()
+    assert "Available agents list" in prompt
+    assert "use subagent_type `worker`" not in prompt
 
 
 # ---------------------------------------------------------------------------
