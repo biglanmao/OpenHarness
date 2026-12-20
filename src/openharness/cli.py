@@ -618,11 +618,26 @@ def _build_dry_run_preview_v2(
     api_format: str | None,
     permission_mode: str | None,
     effort: str | None = None,
+    settings_file: str | None = None,
+    allowed_tools: list[str] | None = None,
+    disallowed_tools: list[str] | None = None,
+    bare: bool = False,
+    mcp_config: list[str] | None = None,
+    verbose: bool = False,
+    session_name: str | None = None,
 ) -> dict[str, object]:
+    """v2-sync copy of :func:`_build_dry_run_preview` (migrate upstream changes
+    here).
+
+    Intentional deltas: loads resources from ``load_resources`` products
+    (skills/commands/mcp/plugins) instead of legacy loaders, passes the
+    assembled ``skill_registry`` to the runtime prompt, and derives per-plugin
+    counts from resource provenance (``source``/paths/slots).
+    """
     from openharness.api.provider import auth_status, detect_provider
-    from openharness.commands import create_default_command_registry
+    from openharness.commands import assemble_command_registry
     from openharness.config import get_config_file_path, load_settings
-    from openharness.prompts.context import build_runtime_system_prompt
+    from openharness.prompts.context_v2 import build_runtime_system_prompt_v2
     from openharness.skills.loader import assemble_skill_registry
     from openharness.tools import create_default_tool_registry
     from openharness.ui.runtime import (
@@ -632,23 +647,37 @@ def _build_dry_run_preview_v2(
     )
 
     resolved_cwd = str(Path(cwd).expanduser().resolve())
-    settings = load_settings().merge_cli_overrides(
+    from openharness.config.cli_options import resolve_effective_settings
+    settings = resolve_effective_settings(
+        load_settings(),
+        settings_file=settings_file,
         model=model,
         max_turns=max_turns,
+        effort=effort,
         base_url=base_url,
         system_prompt=system_prompt,
+        append_system_prompt=append_system_prompt,
         api_key=api_key,
         api_format=api_format,
         permission_mode=permission_mode,
-        effort=effort,
+        verbose=verbose,
+        allowed_tools=allowed_tools,
+        disallowed_tools=disallowed_tools,
+        bare=bare,
+        mcp_config=mcp_config,
+        session_name=session_name,
     )
     provider = detect_provider(settings)
     auth = auth_status(settings)
     profile_name, profile = settings.resolve_profile()
 
+    # v2 delta: use the resource snapshot instead of legacy loaders.
     resources = load_resources(settings, resolved_cwd, include_tools=False)
     skill_registry = getattr(resources, "skill_registry", None) or assemble_skill_registry(resolved_cwd, settings=settings, plugin_skills=resources.skills)
-    command_registry = create_default_command_registry(plugin_commands=resources.commands)
+    command_registry = assemble_command_registry(
+        plugin_commands=resources.commands,
+        skill_registry=skill_registry,
+    )
     command_match = command_registry.lookup(prompt) if prompt else None
     skills = skill_registry.list_skills()
     mcp_servers = resources.mcp_servers
@@ -675,15 +704,11 @@ def _build_dry_run_preview_v2(
 
     preview_prompt = prompt.strip() if prompt else None
     prompt_seed = preview_prompt
-    if append_system_prompt:
-        appended = append_system_prompt.strip()
-        if appended:
-            existing = settings.system_prompt or ""
-            settings = settings.model_copy(update={"system_prompt": f"{existing}\n\n{appended}".strip()})
-    system_prompt_text = build_runtime_system_prompt(
+    system_prompt_text = build_runtime_system_prompt_v2(
         settings,
         cwd=resolved_cwd,
         latest_user_prompt=prompt_seed,
+        include_project_memory=not getattr(settings, "bare", False),
         include_plugin_tools=False,
         skill_registry=skill_registry,
     )
@@ -761,6 +786,11 @@ def _build_dry_run_preview_v2(
             "max_turns": settings.max_turns,
             "effort": settings.effort,
             "passes": settings.passes,
+            "verbose": settings.verbose,
+            "bare": getattr(settings, "bare", False),
+            "allowed_tools": list(settings.permission.allowed_tools),
+            "disallowed_tools": list(settings.permission.denied_tools),
+            "name": settings.session_name,
         },
         "validation": {
             "auth_status": auth,
@@ -1040,6 +1070,18 @@ app.add_typer(autopilot_app)
 
 # ---- mcp subcommands ----
 
+def _mcp_transport_label(cfg: object) -> str:
+    """Return a display label for a dict or pydantic MCP server config."""
+    if isinstance(cfg, dict):
+        value = cfg.get("transport", cfg.get("command", cfg.get("url", "unknown")))
+        return str(value)
+    for attr in ("transport", "command", "url", "type"):
+        value = getattr(cfg, attr, None)
+        if value:
+            return str(value)
+    return "unknown"
+
+
 @mcp_app.command("list")
 def mcp_list() -> None:
     """List configured MCP servers."""
@@ -1070,7 +1112,7 @@ def _mcp_list_v2() -> None:
         print("No MCP servers configured.")
         return
     for name, cfg in configs.items():
-        transport = cfg.get("transport", cfg.get("command", "unknown"))
+        transport = _mcp_transport_label(cfg)
         print(f"  {name}: {transport}")
 
 
@@ -2802,6 +2844,20 @@ def main(
     if dangerously_skip_permissions:
         permission_mode = "full_auto"
 
+    if settings_file or mcp_config:
+        try:
+            from openharness.config import load_settings
+            from openharness.config.cli_options import resolve_effective_settings
+
+            resolve_effective_settings(
+                load_settings(),
+                settings_file=settings_file,
+                mcp_config=mcp_config,
+            )
+        except ValueError as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            raise typer.Exit(1)
+
     # Apply --theme override to settings
     if theme:
         from openharness.config.settings import load_settings, save_settings
@@ -2821,19 +2877,44 @@ def main(
         if print_mode is not None and not prompt:
             print("Error: -p/--print requires a prompt value, e.g. -p 'your prompt'", file=sys.stderr)
             raise typer.Exit(1)
-        preview = _build_dry_run_preview(
-            prompt=prompt,
-            cwd=cwd,
-            model=model,
-            max_turns=max_turns,
-            base_url=base_url,
-            system_prompt=system_prompt,
-            append_system_prompt=append_system_prompt,
-            api_key=api_key,
-            api_format=api_format,
-            permission_mode=permission_mode,
-            effort=effort,
-        )
+        try:
+            preview_kwargs = {
+                "prompt": prompt,
+                "cwd": cwd,
+                "model": model,
+                "max_turns": max_turns,
+                "base_url": base_url,
+                "system_prompt": system_prompt,
+                "append_system_prompt": append_system_prompt,
+                "api_key": api_key,
+                "api_format": api_format,
+                "permission_mode": permission_mode,
+                "effort": effort,
+            }
+            try:
+                import inspect
+
+                preview_params = inspect.signature(_build_dry_run_preview).parameters
+                accepts_extended = "settings_file" in preview_params or any(
+                    param.kind == inspect.Parameter.VAR_KEYWORD
+                    for param in preview_params.values()
+                )
+            except (TypeError, ValueError):
+                accepts_extended = _v2_env_enabled()
+            if accepts_extended:
+                preview_kwargs.update(
+                    settings_file=settings_file,
+                    allowed_tools=allowed_tools,
+                    disallowed_tools=disallowed_tools,
+                    bare=bare,
+                    mcp_config=mcp_config,
+                    verbose=verbose,
+                    session_name=name,
+                )
+            preview = _build_dry_run_preview(**preview_kwargs)
+        except ValueError as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            raise typer.Exit(1)
         effective_output_format = output_format or "text"
         if effective_output_format == "text":
             print(_format_dry_run_preview(preview))
@@ -2902,12 +2983,20 @@ def main(
                 debug=debug,
                 base_url=base_url,
                 system_prompt=system_prompt,
+                append_system_prompt=append_system_prompt,
                 api_key=api_key,
                 restore_messages=session_data.get("messages"),
                 restore_tool_metadata=session_data.get("tool_metadata"),
                 permission_mode=permission_mode,
                 api_format=api_format,
                 effort=effort,
+                settings_file=settings_file,
+                allowed_tools=allowed_tools,
+                disallowed_tools=disallowed_tools,
+                bare=bare,
+                mcp_config=mcp_config,
+                verbose=verbose,
+                session_name=name,
             )
         )
         return
@@ -2931,6 +3020,13 @@ def main(
                 permission_mode=permission_mode,
                 max_turns=max_turns,
                 effort=effort,
+                settings_file=settings_file,
+                allowed_tools=allowed_tools,
+                disallowed_tools=disallowed_tools,
+                bare=bare,
+                mcp_config=mcp_config,
+                verbose=verbose,
+                session_name=name,
             )
         )
         return
@@ -2943,10 +3039,18 @@ def main(
                 max_turns=max_turns,
                 base_url=base_url,
                 system_prompt=system_prompt,
+                append_system_prompt=append_system_prompt,
                 api_key=api_key,
                 api_format=api_format,
                 permission_mode=permission_mode,
                 effort=effort,
+                settings_file=settings_file,
+                allowed_tools=allowed_tools,
+                disallowed_tools=disallowed_tools,
+                bare=bare,
+                mcp_config=mcp_config,
+                verbose=verbose,
+                session_name=name,
             )
         )
         return
@@ -2961,10 +3065,18 @@ def main(
             debug=debug,
             base_url=base_url,
             system_prompt=system_prompt,
+            append_system_prompt=append_system_prompt,
             api_key=api_key,
             api_format=api_format,
             permission_mode=permission_mode,
             effort=effort,
+            settings_file=settings_file,
+            allowed_tools=allowed_tools,
+            disallowed_tools=disallowed_tools,
+            bare=bare,
+            mcp_config=mcp_config,
+            verbose=verbose,
+            session_name=name,
         )
     )
 
@@ -2976,7 +3088,9 @@ def main(
 
 
 def _v2_env_enabled() -> bool:
-    return os.environ.get("OPENHARNESS_RESOURCE_V2", "").strip().lower() in {"1", "true", "yes"}
+    from openharness.config.resource_version import v2_enabled
+
+    return v2_enabled()
 
 
 if _v2_env_enabled():  # noqa: F811

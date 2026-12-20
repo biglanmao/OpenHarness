@@ -139,3 +139,124 @@ class AgentTool(BaseTool):
                 "description": arguments.description,
             },
         )
+
+
+class AgentToolV2(AgentTool):
+    """v2-sync copy of :class:`AgentTool` (migrate upstream changes here).
+
+    Intentional delta: resolves ``subagent_type`` from
+    ``context.metadata["agent_registry"]`` when injected, falling back to the
+    v2 ``assemble_agent_registry`` loader.
+    """
+
+    async def execute(self, arguments: AgentToolInput, context: ToolExecutionContext) -> ToolResult:
+        if arguments.mode not in {"local_agent", "remote_agent", "in_process_teammate"}:
+            return ToolResult(
+                output="Invalid mode. Use local_agent, remote_agent, or in_process_teammate.",
+                is_error=True,
+            )
+
+        # v2 delta: look up the agent definition from the injected registry when available
+        agent_def = None
+        if arguments.subagent_type:
+            agent_registry = (context.metadata or {}).get("agent_registry")
+            if agent_registry is None:
+                from openharness.config import load_settings
+                from openharness.coordinator.agent_definitions import assemble_agent_registry
+                from openharness.plugins.discovery import discover_enabled_plugin_manifests
+
+                metadata = context.metadata or {}
+                settings = load_settings()
+                plugins = discover_enabled_plugin_manifests(
+                    settings,
+                    context.cwd,
+                    extra_roots=metadata.get("extra_plugin_roots"),
+                )
+                agent_registry = assemble_agent_registry(plugins=plugins)
+            agent_def = agent_registry.get(arguments.subagent_type)
+
+        # Resolve team and agent name for the swarm backend
+        team = arguments.team or "default"
+        agent_name = arguments.subagent_type or "agent"
+
+        # Use subprocess backend so spawned agents are registered in
+        # BackgroundTaskManager and are pollable by the task tools.
+        # in_process tasks return asyncio-internal IDs that task tools
+        # cannot query, and subprocess is always available on all platforms.
+        registry = get_backend_registry()
+        executor = registry.get_executor("subprocess")
+
+        config = TeammateSpawnConfig(
+            name=agent_name,
+            team=team,
+            prompt=arguments.prompt,
+            cwd=str(context.cwd),
+            parent_session_id="main",
+            model=arguments.model or (agent_def.model if agent_def else None),
+            command=arguments.command,
+            system_prompt=agent_def.system_prompt if agent_def else None,
+            permissions=agent_def.permissions if agent_def else [],
+            task_type=arguments.mode,
+        )
+
+        try:
+            result = await executor.spawn(config)
+        except Exception as exc:
+            logger.error("Failed to spawn agent: %s", exc)
+            return ToolResult(output=str(exc), is_error=True)
+
+        if not result.success:
+            return ToolResult(output=result.error or "Failed to spawn agent", is_error=True)
+
+        if arguments.team:
+            registry = get_team_registry()
+            try:
+                registry.add_agent(arguments.team, result.task_id)
+            except ValueError:
+                registry.create_team(arguments.team)
+                registry.add_agent(arguments.team, result.task_id)
+
+        if context.hook_executor is not None:
+            manager = get_task_manager()
+            unregister = None
+
+            async def _emit_subagent_stop(task_record) -> None:
+                nonlocal unregister
+                if task_record.id != result.task_id:
+                    return
+                if unregister is not None:
+                    unregister()
+                    unregister = None
+                await context.hook_executor.execute(
+                    HookEvent.SUBAGENT_STOP,
+                    {
+                        "event": HookEvent.SUBAGENT_STOP.value,
+                        "agent_id": result.agent_id,
+                        "task_id": result.task_id,
+                        "backend_type": result.backend_type,
+                        "status": task_record.status,
+                        "return_code": task_record.return_code,
+                        "description": arguments.description,
+                        "subagent_type": arguments.subagent_type or "agent",
+                        "team": team,
+                        "mode": arguments.mode,
+                    },
+                )
+
+            unregister = manager.register_completion_listener(_emit_subagent_stop)
+            task_record = manager.get_task(result.task_id)
+            if task_record is not None and task_record.status in {"completed", "failed", "killed"}:
+                await _emit_subagent_stop(task_record)
+
+        return ToolResult(
+            output=(
+                f"Spawned agent {result.agent_id} "
+                f"(task_id={result.task_id}, backend={result.backend_type})"
+            ),
+            metadata={
+                "agent_id": result.agent_id,
+                "task_id": result.task_id,
+                "backend_type": result.backend_type,
+                "description": arguments.description,
+            },
+        )

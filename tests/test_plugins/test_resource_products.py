@@ -401,22 +401,6 @@ def test_mcp_three_layer_and_equivalence(project):
     assert "alpha:demo" in merged
 
 
-def test_cached_skill_registry_reuses_and_invalidates(project, monkeypatch):
-    from openharness.skills.loader import cached_skill_registry
-
-    repo, plugins_root = project
-    _write_plugin(plugins_root, "alpha")
-    settings = Settings(allow_project_plugins=True)
-
-    first = cached_skill_registry(repo, settings=settings, include_plugin_tools=False)
-    second = cached_skill_registry(repo, settings=settings, include_plugin_tools=False)
-    assert first is second, "same inputs should reuse the cached registry"
-
-    changed = Settings(allow_project_plugins=True, enabled_plugins={"alpha": False})
-    third = cached_skill_registry(repo, settings=changed, include_plugin_tools=False)
-    assert third is not first, "settings change should invalidate the cache"
-
-
 def test_command_dir_form_names_have_no_leading_colon(tmp_path, monkeypatch):
     from openharness.commands.loader import assemble_command_definitions
 
@@ -455,3 +439,202 @@ def test_assemble_command_registry_uses_injected_skill_registry_without_env(proj
     ))
     commands = assemble_command_registry(skill_registry=registry)
     assert "/hello" in [f"/{c.name}" for c in commands.list_commands()]
+
+
+def test_v2_context_and_skills_handlers_use_injected_registry(tmp_path, monkeypatch):
+    import asyncio
+    from types import SimpleNamespace
+
+    from openharness.commands.registry import CommandContext, assemble_command_registry
+    from openharness.skills.registry import SkillRegistry
+    from openharness.skills.types import SkillDefinition
+
+    monkeypatch.setenv("OPENHARNESS_CONFIG_DIR", str(tmp_path / "config"))
+    registry = SkillRegistry()
+    registry.register(SkillDefinition(
+        name="hello", description="hello skill", content="HELLO BODY", source="user",
+        command_name="hello", user_invocable=True,
+    ))
+    commands = assemble_command_registry(skill_registry=registry)
+    engine = SimpleNamespace(tool_metadata={"skill_registry": registry})
+    context = CommandContext(engine=engine, cwd=str(tmp_path), include_project_memory=False)
+
+    skills_handler = commands.lookup("/skills")[0].handler
+    listed = asyncio.run(skills_handler("", context))
+    assert "hello" in listed.message
+    detail = asyncio.run(skills_handler("hello", context))
+    assert detail.message == "HELLO BODY"
+
+    import openharness.prompts.context as prompt_ctx
+    monkeypatch.setattr(
+        prompt_ctx, "load_skill_registry",
+        lambda *a, **k: (_ for _ in ()).throw(AssertionError("old load_skill_registry called")),
+    )
+    context_handler = commands.lookup("/context")[0].handler
+    result = asyncio.run(context_handler("", context))
+    assert isinstance(result.message, str)
+
+
+def test_v2_tools_and_skill_commands_use_engine_injected_registries(monkeypatch):
+    import asyncio
+    from types import SimpleNamespace
+
+    from openharness.commands.registry import (
+        CommandContext,
+        lookup_skill_slash_command_v2,
+    )
+    from openharness.skills.registry import SkillRegistry
+    from openharness.skills.types import SkillDefinition
+    from openharness.tools.base import ToolExecutionContext
+    from openharness.tools.skill_tool import SkillToolV2
+
+    registry = SkillRegistry()
+    registry.register(SkillDefinition(
+        name="hello", description="hello skill", content="HELLO BODY", source="user",
+        command_name="hello", user_invocable=True,
+    ))
+
+    import openharness.tools.skill_tool as skill_tool_mod
+    import openharness.commands.registry as registry_mod
+
+    monkeypatch.setattr(
+        skill_tool_mod, "load_skill_registry",
+        lambda *a, **k: (_ for _ in ()).throw(AssertionError("old loader called")),
+    )
+    monkeypatch.setattr(
+        registry_mod, "load_skill_registry",
+        lambda *a, **k: (_ for _ in ()).throw(AssertionError("old loader called")),
+    )
+
+    # SkillToolV2 reads injected registry from ToolExecutionContext.metadata
+    tool = SkillToolV2()
+    result = asyncio.run(tool.execute(
+        tool.input_model(name="hello"),
+        ToolExecutionContext(cwd=Path("/tmp"), metadata={"skill_registry": registry}),
+    ))
+    assert result.output == "HELLO BODY"
+
+    # v2 skill command lookup/handler read injected registry from engine.tool_metadata
+    engine = SimpleNamespace(tool_metadata={"skill_registry": registry})
+    context = CommandContext(engine=engine, cwd="/tmp")
+    parsed = lookup_skill_slash_command_v2("/hello", context)
+    assert parsed is not None
+    command, args = parsed
+    outcome = asyncio.run(command.handler(args, context))
+    assert outcome.submit_prompt == "HELLO BODY"
+
+
+def test_coordinator_context_v2_uses_injected_registry():
+    from openharness.coordinator.agent_definitions import AgentRegistry, assemble_agent_registry
+    from openharness.coordinator.coordinator_mode import build_coordinator_user_context
+    import os
+
+    registry = assemble_agent_registry()
+    agents = registry.list_agents()
+    assert agents
+    monkeypatch_flag = os.environ.get("CLAUDE_CODE_COORDINATOR_MODE")
+    os.environ["CLAUDE_CODE_COORDINATOR_MODE"] = "1"
+    try:
+        ctx = build_coordinator_user_context(agents=agents)
+        assert "workerToolsContext" in ctx
+        assert any(a.name in ctx["workerToolsContext"] for a in agents)
+    finally:
+        if monkeypatch_flag is None:
+            os.environ.pop("CLAUDE_CODE_COORDINATOR_MODE", None)
+        else:
+            os.environ["CLAUDE_CODE_COORDINATOR_MODE"] = monkeypatch_flag
+
+
+def test_v2_loaded_plugins_adapter_preserves_contract(project):
+    from openharness.plugins.types import LoadedPlugin
+    from openharness.ui.runtime import _loaded_plugins_from_resources
+
+    repo, plugins_root = project
+    _write_plugin(plugins_root, "alpha")
+    resources = load_resources(Settings(allow_project_plugins=True), repo)
+
+    plugin = _loaded_plugins_from_resources(resources)[0]
+    assert isinstance(plugin, LoadedPlugin)
+    assert plugin.name == "alpha"
+    assert plugin.enabled is True
+    assert plugin.manifest.name == "alpha"
+    assert [skill.name for skill in plugin.skills] == ["hello"]
+    assert "demo" in plugin.mcp_servers
+
+
+def test_v2_context_handler_uses_effective_settings():
+    import asyncio
+    from types import SimpleNamespace
+
+    from openharness.commands.registry import CommandContext, assemble_command_registry
+    from openharness.config.settings import PermissionSettings
+    from openharness.permissions.modes import PermissionMode
+
+    effective = Settings(
+        permission=PermissionSettings(mode=PermissionMode.PLAN),
+        effort="high",
+        memory={"enabled": False},
+    )
+    registry = SkillRegistry()
+    commands = assemble_command_registry(skill_registry=registry)
+    context = CommandContext(
+        engine=SimpleNamespace(tool_metadata={"skill_registry": registry}),
+        cwd="/tmp",
+        include_project_memory=False,
+        settings=effective,
+    )
+    result = asyncio.run(commands.lookup("/context")[0].handler("", context))
+    assert "Plan mode is enabled" in result.message
+    assert "Effort: high" in result.message
+
+
+def test_register_resource_syncs_commands_and_tools_products(project):
+    repo, _plugins_root = project
+    resources = load_resources(Settings(allow_project_plugins=False), repo)
+
+    command_item = object()
+    commands_before = len(resources.commands)
+    assert len(resources.products["commands"]) == commands_before
+    resources.register_resource("commands", command_item)
+    assert len(resources.commands) == commands_before + 1
+    assert len(resources.products["commands"]) == commands_before + 1
+    assert resources.products["commands"][-1] is command_item
+
+    tool_item = object()
+    tools_before = len(resources.tools)
+    assert len(resources.products["tools"]) == tools_before
+    resources.register_resource("tools", tool_item)
+    assert len(resources.tools) == tools_before + 1
+    assert len(resources.products["tools"]) == tools_before + 1
+    assert resources.products["tools"][-1] is tool_item
+
+
+def test_v2_loaded_plugins_adapter_includes_plugin_tools(project):
+    from openharness.ui.runtime import _loaded_plugins_from_resources
+
+    repo, plugins_root = project
+    plugin_dir = _write_plugin(plugins_root, "tooled")
+    tools_dir = plugin_dir / "tools"
+    tools_dir.mkdir(parents=True, exist_ok=True)
+    (tools_dir / "demo_tool.py").write_text(
+        "from pydantic import BaseModel\n"
+        "from openharness.tools.base import BaseTool, ToolExecutionContext, ToolResult\n"
+        "class _Input(BaseModel):\n    pass\n"
+        "class DemoTool(BaseTool):\n"
+        "    name = 'demo_tool'\n"
+        "    description = 'demo tool'\n"
+        "    input_model = _Input\n"
+        "    async def execute(self, arguments, context):\n"
+        "        return ToolResult(output='ok')\n",
+        encoding="utf-8",
+    )
+
+    resources = load_resources(Settings(allow_project_plugins=True), repo)
+    plugin = next(
+        plugin
+        for plugin in _loaded_plugins_from_resources(resources)
+        if plugin.name == "tooled"
+    )
+    assert [tool.name for tool in plugin.tools] == ["demo_tool"]
+    assert resources.products["tools"][-1].name == "demo_tool"
+

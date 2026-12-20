@@ -90,6 +90,14 @@ def build_backend_command(
     api_format: str | None = None,
     permission_mode: str | None = None,
     debug: bool = False,
+    settings_file: str | None = None,
+    append_system_prompt: str | None = None,
+    allowed_tools: list[str] | None = None,
+    disallowed_tools: list[str] | None = None,
+    bare: bool = False,
+    mcp_config: list[str] | None = None,
+    verbose: bool = False,
+    session_name: str | None = None,
 ) -> list[str]:
     """Return the command used by the React frontend to spawn the backend host."""
     command = [sys.executable, "-m", "openharness", "--backend-only"]
@@ -113,6 +121,22 @@ def build_backend_command(
         command.extend(["--api-format", api_format])
     if permission_mode:
         command.extend(["--permission-mode", permission_mode])
+    if settings_file:
+        command.extend(["--settings", settings_file])
+    if append_system_prompt:
+        command.extend(["--append-system-prompt", append_system_prompt])
+    if allowed_tools:
+        command.extend(["--allowed-tools", ",".join(allowed_tools)])
+    if disallowed_tools:
+        command.extend(["--disallowed-tools", ",".join(disallowed_tools)])
+    if bare:
+        command.append("--bare")
+    for spec in mcp_config or ():
+        command.extend(["--mcp-config", str(spec)])
+    if verbose:
+        command.append("--verbose")
+    if session_name:
+        command.extend(["--name", session_name])
     return command
 
 
@@ -129,6 +153,14 @@ async def launch_react_tui(
     api_format: str | None = None,
     permission_mode: str | None = None,
     debug: bool = False,
+    settings_file: str | None = None,
+    append_system_prompt: str | None = None,
+    allowed_tools: list[str] | None = None,
+    disallowed_tools: list[str] | None = None,
+    bare: bool = False,
+    mcp_config: list[str] | None = None,
+    verbose: bool = False,
+    session_name: str | None = None,
 ) -> int:
     """Launch the React terminal frontend as the default UI."""
     frontend_dir = get_frontend_dir()
@@ -163,6 +195,14 @@ async def launch_react_tui(
                 api_format=api_format,
                 permission_mode=permission_mode,
                 debug=debug,
+                settings_file=settings_file,
+                append_system_prompt=append_system_prompt,
+                allowed_tools=allowed_tools,
+                disallowed_tools=disallowed_tools,
+                bare=bare,
+                mcp_config=mcp_config,
+                verbose=verbose,
+                session_name=session_name,
             ),
             "initial_prompt": prompt,
             "theme": _resolve_theme(),

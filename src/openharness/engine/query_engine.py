@@ -6,8 +6,9 @@ from pathlib import Path
 from typing import AsyncIterator
 
 from openharness.api.client import SupportsStreamingMessages
+from openharness.config.resource_version import v2_enabled
 from openharness.engine.cost_tracker import CostTracker
-from openharness.coordinator.coordinator_mode import get_coordinator_user_context
+from openharness.coordinator.coordinator_mode import build_coordinator_user_context, get_coordinator_user_context
 from openharness.engine.messages import ConversationMessage, TextBlock, ToolResultBlock, sanitize_conversation_messages
 from openharness.engine.query import AskUserPrompt, PermissionPrompt, QueryContext, remember_user_goal, run_query
 from openharness.engine.stream_events import AssistantTurnComplete, StreamEvent, ToolExecutionCompleted
@@ -133,6 +134,20 @@ class QueryEngine:
             role="user",
             content=[TextBlock(text=f"# Coordinator User Context\n\n{worker_tools_context}")],
         )
+
+    if v2_enabled():
+        def _build_coordinator_context_message(self) -> ConversationMessage | None:  # noqa: F811
+            """v2: coordinator context uses the assembled agent registry."""
+            registry = self._tool_metadata.get("agent_registry")
+            agents = registry.list_agents() if registry is not None else []
+            context = build_coordinator_user_context(agents=agents)
+            worker_tools_context = context.get("workerToolsContext")
+            if not worker_tools_context:
+                return None
+            return ConversationMessage(
+                role="user",
+                content=[TextBlock(text=f"# Coordinator User Context\n\n{worker_tools_context}")],
+            )
 
     def load_messages(self, messages: list[ConversationMessage]) -> None:
         """Replace the in-memory conversation history."""

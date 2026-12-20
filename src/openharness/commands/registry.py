@@ -30,6 +30,7 @@ from openharness.bridge.types import WorkSecret
 from openharness.bridge.work_secret import build_sdk_url, decode_work_secret, encode_work_secret
 from openharness.api.provider import auth_status, detect_provider
 from openharness.config.settings import Settings, display_model_setting, load_settings, save_settings
+from openharness.config.resource_version import v2_enabled
 from openharness.engine.messages import ConversationMessage, sanitize_conversation_messages
 from openharness.engine.query_engine import QueryEngine
 from openharness.memory import (
@@ -65,6 +66,7 @@ from openharness.output_styles import load_output_styles
 from openharness.permissions import PermissionChecker, PermissionMode
 from openharness.plugins import load_plugins
 from openharness.prompts import build_runtime_system_prompt
+from openharness.prompts.context_v2 import build_runtime_system_prompt_v2
 from openharness.plugins.installer import install_plugin_from_path, uninstall_plugin
 from openharness.services import (
     build_post_compact_messages,
@@ -89,7 +91,6 @@ from openharness.services.session_memory import (
 )
 from openharness.services.session_backend import DEFAULT_SESSION_BACKEND, SessionBackend
 from openharness.skills import load_skill_registry
-from openharness.skills.loader import cached_skill_registry
 from openharness.skills.registry import SkillRegistry
 from openharness.skills.types import SkillDefinition
 from openharness.tasks import get_task_manager
@@ -148,6 +149,7 @@ class CommandContext:
     extra_plugin_roots: Iterable[str | Path] | None = None
     memory_backend: MemoryCommandBackend | None = None
     include_project_memory: bool = True
+    settings: Settings | None = None
 
 
 CommandHandler = Callable[[str, CommandContext], Awaitable[CommandResult]]
@@ -367,7 +369,7 @@ def _is_valid_skill_command_name(name: str) -> bool:
 
 
 async def _skill_command_handler(args: str, context: CommandContext, *, skill_name: str) -> CommandResult:
-    skill_registry = cached_skill_registry(
+    skill_registry = load_skill_registry(
         context.cwd,
         extra_skill_dirs=context.extra_skill_dirs,
         extra_plugin_roots=context.extra_plugin_roots,
@@ -411,7 +413,7 @@ def lookup_skill_slash_command(raw_input: str, context: CommandContext) -> tuple
     name = name.strip()
     if not _is_valid_skill_command_name(name):
         return None
-    skill_registry = cached_skill_registry(
+    skill_registry = load_skill_registry(
         context.cwd,
         extra_skill_dirs=context.extra_skill_dirs,
         extra_plugin_roots=context.extra_plugin_roots,
@@ -423,6 +425,94 @@ def lookup_skill_slash_command(raw_input: str, context: CommandContext) -> tuple
     if not _is_valid_skill_command_name(command_name):
         return None
     return _make_skill_slash_command(command_name, f"Invoke the {command_name} skill"), args.strip()
+
+
+def _injected_skill_registry(context: CommandContext):
+    """Return the v2 skill registry injected via engine.tool_metadata, if any."""
+    engine = getattr(context, "engine", None)
+    metadata = getattr(engine, "tool_metadata", None) if engine is not None else None
+    return metadata.get("skill_registry") if isinstance(metadata, dict) else None
+
+
+def _effective_settings_for_context(context: CommandContext) -> Settings:
+    """Return runtime effective settings carried by the command context."""
+    settings = getattr(context, "settings", None)
+    if settings is not None:
+        return settings
+    engine = getattr(context, "engine", None)
+    engine_settings = getattr(engine, "_settings", None) if engine is not None else None
+    return engine_settings if engine_settings is not None else load_settings()
+
+
+def _v2_skill_registry_for_context(context: CommandContext) -> SkillRegistry:
+    """Return the injected v2 skill registry, or assemble one via v2 loaders."""
+    skill_registry = _injected_skill_registry(context)
+    if skill_registry is not None:
+        return skill_registry
+
+    from openharness.config import load_settings
+    from openharness.plugins.discovery import discover_enabled_plugin_manifests
+    from openharness.skills.loader import assemble_skill_registry
+
+    settings = load_settings()
+    plugins = discover_enabled_plugin_manifests(
+        settings,
+        context.cwd,
+        extra_roots=context.extra_plugin_roots,
+    )
+    return assemble_skill_registry(
+        context.cwd,
+        extra_skill_dirs=context.extra_skill_dirs,
+        settings=settings,
+        plugins=plugins,
+    )
+
+
+async def _skill_command_handler_v2(args: str, context: CommandContext, *, skill_name: str) -> CommandResult:
+    """v2 variant: prefer the injected SkillRegistry from the engine context."""
+    skill_registry = _v2_skill_registry_for_context(context)
+    skill = skill_registry.get(skill_name)
+    if skill is None:
+        return CommandResult(message=f"Skill not found: {skill_name}", refresh_runtime=True)
+    if not skill.user_invocable:
+        return CommandResult(
+            message=(
+                f"This skill can only be invoked by the model, not directly by users. "
+                f"Ask the model to use the {skill_name!r} skill for you."
+            )
+        )
+    prompt = _render_skill_command_prompt(skill, args, getattr(context, "session_id", None))
+    return CommandResult(submit_prompt=prompt, submit_model=skill.model)
+
+
+def _make_skill_slash_command_v2(skill_name: str, description: str) -> SlashCommand:
+    return SlashCommand(
+        skill_name,
+        description,
+        lambda args, context, skill_name=skill_name: _skill_command_handler_v2(
+            args,
+            context,
+            skill_name=skill_name,
+        ),
+    )
+
+
+def lookup_skill_slash_command_v2(raw_input: str, context: CommandContext) -> tuple[SlashCommand, str] | None:
+    """v2 variant: resolve a skill slash command using the injected registry."""
+    if not raw_input.startswith("/"):
+        return None
+    name, _, args = raw_input[1:].partition(" ")
+    name = name.strip()
+    if not _is_valid_skill_command_name(name):
+        return None
+    skill_registry = _v2_skill_registry_for_context(context)
+    skill = skill_registry.get(name)
+    if skill is None or not skill.user_invocable:
+        return None
+    command_name = _skill_command_name(skill)
+    if not _is_valid_skill_command_name(command_name):
+        return None
+    return _make_skill_slash_command_v2(command_name, f"Invoke the {command_name} skill"), args.strip()
 
 
 def _register_user_invocable_skill_commands(registry: CommandRegistry) -> None:
@@ -451,7 +541,11 @@ def _register_user_invocable_skill_commands_v2(
 ) -> None:
     """v2 variant: derive slash commands from the injected skill registry."""
 
-    for skill in (skill_registry or load_skill_registry()).list_skills():
+    if skill_registry is None:
+        from openharness.skills.loader import assemble_skill_registry
+
+        skill_registry = assemble_skill_registry()
+    for skill in skill_registry.list_skills():
         if not skill.user_invocable:
             continue
         command_name = _skill_command_name(skill)
@@ -460,7 +554,7 @@ def _register_user_invocable_skill_commands_v2(
         if registry.lookup(f"/{command_name}") is not None:
             continue
         registry.register(
-            _make_skill_slash_command(command_name, f"Invoke the {command_name} skill")
+            _make_skill_slash_command_v2(command_name, f"Invoke the {command_name} skill")
         )
 
 
@@ -560,12 +654,16 @@ def _register_builtin_commands_v2(
             version = "0.1.7"
         return CommandResult(message=f"OpenHarness {version}")
 
-    async def _context_handler(_: str, context: CommandContext) -> CommandResult:
-        settings = load_settings()
-        prompt = build_runtime_system_prompt(
+    async def _context_handler_v2(_: str, context: CommandContext) -> CommandResult:
+        settings = _effective_settings_for_context(context)
+        skill_registry = _v2_skill_registry_for_context(context)
+        prompt = build_runtime_system_prompt_v2(
             settings,
             cwd=context.cwd,
+            extra_skill_dirs=context.extra_skill_dirs,
+            extra_plugin_roots=context.extra_plugin_roots,
             include_project_memory=context.include_project_memory,
+            skill_registry=skill_registry,
         )
         return CommandResult(message=prompt)
 
@@ -963,13 +1061,17 @@ def _register_builtin_commands_v2(
             safe_name = "".join(character for character in tokens[1] if character.isalnum() or character in {"-", "_"})
             if not safe_name:
                 return CommandResult(message="Usage: /session tag NAME")
+            effective_settings = _effective_settings_for_context(context)
             snapshot_path = context.session_backend.save_snapshot(
                 cwd=context.cwd,
-                model=context.app_state.get().model if context.app_state is not None else load_settings().model,
-                system_prompt=build_runtime_system_prompt(
-                    load_settings(),
+                model=context.app_state.get().model if context.app_state is not None else effective_settings.model,
+                system_prompt=build_runtime_system_prompt_v2(
+                    effective_settings,
                     cwd=context.cwd,
+                    extra_skill_dirs=context.extra_skill_dirs,
+                    extra_plugin_roots=context.extra_plugin_roots,
                     include_project_memory=context.include_project_memory,
+                    skill_registry=_v2_skill_registry_for_context(context),
                 ),
                 messages=context.engine.messages,
                 usage=context.engine.total_usage,
@@ -1177,23 +1279,8 @@ def _register_builtin_commands_v2(
             message="Usage: /bridge [show|encode API_BASE_URL TOKEN|decode SECRET|sdk API_BASE_URL SESSION_ID|spawn CMD|list|output SESSION_ID|stop SESSION_ID]"
         )
 
-    async def _reload_plugins_handler(_: str, context: CommandContext) -> CommandResult:
-        settings = load_settings()
-        plugins = load_plugins(settings, context.cwd, extra_roots=context.extra_plugin_roots)
-        if not plugins:
-            return CommandResult(message="No plugins discovered.")
-        lines = ["Reloaded plugins:"]
-        for plugin in plugins:
-            state = "enabled" if plugin.enabled else "disabled"
-            lines.append(f"- {plugin.manifest.name} [{state}]")
-        return CommandResult(message="\n".join(lines))
-
-    async def _skills_handler(args: str, context: CommandContext) -> CommandResult:
-        skill_registry = cached_skill_registry(
-            context.cwd,
-            extra_skill_dirs=context.extra_skill_dirs,
-            extra_plugin_roots=context.extra_plugin_roots,
-        )
+    async def _skills_handler_v2(args: str, context: CommandContext) -> CommandResult:
+        skill_registry = _v2_skill_registry_for_context(context)
         if args:
             skill = skill_registry.get(args)
             if skill is None:
@@ -1311,7 +1398,8 @@ def _register_builtin_commands_v2(
 
     async def _effort_handler(args: str, context: CommandContext) -> CommandResult:
         settings = load_settings()
-        current = context.app_state.get().effort if context.app_state is not None else settings.effort
+        effective_settings = _effective_settings_for_context(context)
+        current = context.app_state.get().effort if context.app_state is not None else effective_settings.effort
         value = args.strip() or "show"
         if value == "show":
             return CommandResult(message=f"Reasoning effort: {current}")
@@ -1321,12 +1409,16 @@ def _register_builtin_commands_v2(
             return CommandResult(message="Usage: /effort [show|low|medium|high|xhigh]")
         settings.effort = value
         save_settings(settings)
+        effective_settings = effective_settings.model_copy(update={"effort": value})
         context.engine.set_effort(value)
         context.engine.set_system_prompt(
-            build_runtime_system_prompt(
-                settings,
+            build_runtime_system_prompt_v2(
+                effective_settings,
                 cwd=context.cwd,
+                extra_skill_dirs=context.extra_skill_dirs,
+                extra_plugin_roots=context.extra_plugin_roots,
                 include_project_memory=context.include_project_memory,
+                skill_registry=_v2_skill_registry_for_context(context),
             )
         )
         if context.app_state is not None:
@@ -1335,7 +1427,8 @@ def _register_builtin_commands_v2(
 
     async def _passes_handler(args: str, context: CommandContext) -> CommandResult:
         settings = load_settings()
-        current = context.app_state.get().passes if context.app_state is not None else settings.passes
+        effective_settings = _effective_settings_for_context(context)
+        current = context.app_state.get().passes if context.app_state is not None else effective_settings.passes
         value = args.strip() or "show"
         if value == "show":
             return CommandResult(message=f"Passes: {current}")
@@ -1345,11 +1438,15 @@ def _register_builtin_commands_v2(
             return CommandResult(message="Usage: /passes [show|COUNT]")
         settings.passes = passes
         save_settings(settings)
+        effective_settings = effective_settings.model_copy(update={"passes": passes})
         context.engine.set_system_prompt(
-            build_runtime_system_prompt(
-                settings,
+            build_runtime_system_prompt_v2(
+                effective_settings,
                 cwd=context.cwd,
+                extra_skill_dirs=context.extra_skill_dirs,
+                extra_plugin_roots=context.extra_plugin_roots,
                 include_project_memory=context.include_project_memory,
+                skill_registry=_v2_skill_registry_for_context(context),
             )
         )
         if context.app_state is not None:
@@ -1523,35 +1620,6 @@ def _register_builtin_commands_v2(
             save_settings(settings)
             return CommandResult(message=f"Saved MCP auth for {server_name}. Restart session to reconnect.")
         return CommandResult(message=context.mcp_summary or "No MCP servers configured.")
-
-    async def _plugin_handler(args: str, context: CommandContext) -> CommandResult:
-        settings = load_settings()
-        tokens = args.split()
-        if not tokens or tokens[0] == "list":
-            return CommandResult(message=context.plugin_summary or "No plugins discovered.")
-        if tokens[0] == "enable" and len(tokens) == 2:
-            settings.enabled_plugins[tokens[1]] = True
-            save_settings(settings)
-            return CommandResult(message=f"Enabled plugin '{tokens[1]}'. Restart session to reload.")
-        if tokens[0] == "disable" and len(tokens) == 2:
-            settings.enabled_plugins[tokens[1]] = False
-            save_settings(settings)
-            return CommandResult(message=f"Disabled plugin '{tokens[1]}'. Restart session to reload.")
-        if tokens[0] == "install" and len(tokens) == 2:
-            path = install_plugin_from_path(tokens[1])
-            return CommandResult(message=f"Installed plugin to {path}")
-        if tokens[0] == "uninstall" and len(tokens) == 2:
-            try:
-                removed = uninstall_plugin(tokens[1])
-            except ValueError:
-                return CommandResult(message=f"Invalid plugin name '{tokens[1]}'")
-            if removed:
-                return CommandResult(message=f"Uninstalled plugin '{tokens[1]}'")
-            return CommandResult(message=f"Plugin '{tokens[1]}' not found")
-        plugins = load_plugins(settings, context.cwd, extra_roots=context.extra_plugin_roots)
-        if plugins:
-            return CommandResult(message=context.plugin_summary)
-        return CommandResult(message="Usage: /plugin [list|enable NAME|disable NAME|install PATH|uninstall NAME]")
 
     _MODE_LABELS = {"default": "Default", "plan": "Plan Mode", "full_auto": "Auto"}
 
@@ -2405,7 +2473,7 @@ def _register_builtin_commands_v2(
     registry.register(SlashCommand("clear", "Clear conversation history", _clear_handler))
     registry.register(SlashCommand("version", "Show the installed OpenHarness version", _version_handler))
     registry.register(SlashCommand("status", "Show session status", _status_handler))
-    registry.register(SlashCommand("context", "Show the active runtime system prompt", _context_handler))
+    registry.register(SlashCommand("context", "Show the active runtime system prompt", _context_handler_v2))
     registry.register(
         SlashCommand(
             "summary",
@@ -2468,7 +2536,7 @@ def _register_builtin_commands_v2(
     )
     registry.register(SlashCommand("feedback", "Save CLI feedback to the local feedback log", _feedback_handler))
     registry.register(SlashCommand("onboarding", "Show the quickstart guide", _onboarding_handler))
-    registry.register(SlashCommand("skills", "List or show available skills", _skills_handler))
+    registry.register(SlashCommand("skills", "List or show available skills", _skills_handler_v2))
     _register_user_invocable_skill_commands_v2(registry, skill_registry)
     registry.register(
         SlashCommand(
@@ -2492,7 +2560,7 @@ def _register_builtin_commands_v2(
         SlashCommand(
             "plugin",
             "Manage plugins",
-            _PLUGIN_HANDLER or _plugin_handler,
+            _plugin_handler_v2,
             remote_invocable=False,
             remote_admin_opt_in=True,
         )
@@ -2501,7 +2569,7 @@ def _register_builtin_commands_v2(
         SlashCommand(
             "reload-plugins",
             "Reload plugin discovery for this workspace",
-            _RELOAD_PLUGINS_HANDLER or _reload_plugins_handler,
+            _reload_plugins_handler_v2,
             remote_invocable=False,
             remote_admin_opt_in=True,
         )
@@ -3357,7 +3425,7 @@ def create_default_command_registry(
         return CommandResult(message="\n".join(lines))
 
     async def _skills_handler(args: str, context: CommandContext) -> CommandResult:
-        skill_registry = cached_skill_registry(
+        skill_registry = load_skill_registry(
             context.cwd,
             extra_skill_dirs=context.extra_skill_dirs,
             extra_plugin_roots=context.extra_plugin_roots,
@@ -5036,7 +5104,7 @@ def _resolve_memory_candidate(memory_dir: Path, candidate: str) -> tuple[Path | 
 # handlers and skill slash commands derive from the injected skill registry.
 # ---------------------------------------------------------------------------
 
-_RESOURCE_V2_ENABLED = os.environ.get("OPENHARNESS_RESOURCE_V2", "").strip().lower() in {"1", "true", "yes"}
+_RESOURCE_V2_ENABLED = v2_enabled()
 
 if _RESOURCE_V2_ENABLED:
     _RELOAD_PLUGINS_HANDLER = _reload_plugins_handler_v2

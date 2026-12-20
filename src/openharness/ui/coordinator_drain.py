@@ -19,6 +19,9 @@ from openharness.coordinator.coordinator_mode import (
 )
 from openharness.engine.query import MaxTurnsExceeded
 from openharness.prompts.context import build_runtime_system_prompt
+from openharness.prompts.context_v2 import build_runtime_system_prompt_v2
+
+_ORIGINAL_PROMPT_BUILDER = build_runtime_system_prompt
 from openharness.tasks.manager import get_task_manager
 
 
@@ -156,6 +159,58 @@ async def submit_follow_up(
     )
 
 
+async def submit_follow_up_v2(
+    bundle,
+    message: str,
+    *,
+    prompt_seed: str,
+    print_system,
+    render_event,
+) -> None:
+    """v2-sync copy of :func:`submit_follow_up` (migrate upstream changes here).
+
+    Intentional delta: passes the injected ``bundle.skill_registry`` (when
+    present) to ``build_runtime_system_prompt``.
+    """
+    from openharness.ui.runtime import _format_pending_tool_results
+
+    settings = bundle.current_settings()
+    if bundle.enforce_max_turns:
+        bundle.engine.set_max_turns(settings.max_turns)
+    prompt_builder = (
+        build_runtime_system_prompt
+        if build_runtime_system_prompt is not _ORIGINAL_PROMPT_BUILDER
+        else build_runtime_system_prompt_v2
+    )
+    system_prompt = prompt_builder(
+        settings,
+        cwd=bundle.cwd,
+        latest_user_prompt=prompt_seed,
+        extra_skill_dirs=bundle.extra_skill_dirs,
+        extra_plugin_roots=bundle.extra_plugin_roots,
+        include_project_memory=getattr(bundle, "include_project_memory", True),
+        skill_registry=getattr(bundle, "skill_registry", None),
+    )
+    bundle.engine.set_system_prompt(system_prompt)
+    try:
+        async for event in bundle.engine.submit_message(message):
+            await render_event(event)
+    except MaxTurnsExceeded as exc:
+        await print_system(f"Stopped after {exc.max_turns} turns (max_turns).")
+        pending = _format_pending_tool_results(bundle.engine.messages)
+        if pending:
+            await print_system(pending)
+    bundle.session_backend.save_snapshot(
+        cwd=bundle.cwd,
+        model=settings.model,
+        system_prompt=system_prompt,
+        messages=bundle.engine.messages,
+        usage=bundle.engine.total_usage,
+        session_id=bundle.session_id,
+        tool_metadata=bundle.engine.tool_metadata,
+    )
+
+
 async def drain_coordinator_async_agents(
     bundle,
     *,
@@ -196,3 +251,10 @@ async def drain_coordinator_async_agents(
             print_system=print_system,
             render_event=render_event,
         )
+
+
+# Version switch: upper layers keep calling ``submit_follow_up`` unchanged.
+from openharness.config.resource_version import v2_enabled as _v2_enabled  # noqa: E402
+
+if _v2_enabled():
+    submit_follow_up = submit_follow_up_v2  # noqa: F811

@@ -265,6 +265,42 @@ def get_coordinator_user_context(
     return {"workerToolsContext": content}
 
 
+def build_coordinator_user_context(
+    agents: list | None = None,
+    mcp_clients: list[dict[str, str]] | None = None,
+    scratchpad_dir: Optional[str] = None,
+) -> dict[str, str]:
+    """v2 variant of get_coordinator_user_context: consumes an already
+    assembled agent list instead of loading agent definitions itself."""
+    if not is_coordinator_mode():
+        return {}
+
+    is_simple = os.environ.get("CLAUDE_CODE_SIMPLE", "").lower() in {"1", "true", "yes"}
+    tools = sorted(_SIMPLE_WORKER_TOOLS if is_simple else _WORKER_TOOLS)
+    worker_tools_str = ", ".join(tools)
+
+    content = (
+        f"Workers spawned via the {_AGENT_TOOL_NAME} tool have access to these tools: "
+        f"{worker_tools_str}"
+    )
+
+    if agents:
+        content += "\n\n" + _format_available_agents(list(agents))
+
+    if mcp_clients:
+        server_names = ", ".join(c["name"] for c in mcp_clients)
+        content += f"\n\nWorkers also have access to MCP tools from connected MCP servers: {server_names}"
+
+    if scratchpad_dir:
+        content += (
+            f"\n\nScratchpad directory: {scratchpad_dir}\n"
+            "Workers can read and write here without permission prompts. "
+            "Use this for durable cross-worker knowledge — structure files however fits the work."
+        )
+
+    return {"workerToolsContext": content}
+
+
 def get_coordinator_system_prompt() -> str:
     """Return the system prompt injected when running in coordinator mode."""
     is_simple = os.environ.get("CLAUDE_CODE_SIMPLE", "").lower() in {"1", "true", "yes"}

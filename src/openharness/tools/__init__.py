@@ -1,7 +1,7 @@
 """Built-in tool registration."""
 
 from openharness.tools.ask_user_question_tool import AskUserQuestionTool
-from openharness.tools.agent_tool import AgentTool
+from openharness.tools.agent_tool import AgentTool, AgentToolV2
 from openharness.tools.bash_tool import BashTool
 from openharness.tools.base import BaseTool, ToolExecutionContext, ToolRegistry, ToolResult
 from openharness.tools.brief_tool import BriefTool
@@ -29,7 +29,7 @@ from openharness.tools.notebook_edit_tool import NotebookEditTool
 from openharness.tools.read_mcp_resource_tool import ReadMcpResourceTool
 from openharness.tools.remote_trigger_tool import RemoteTriggerTool
 from openharness.tools.send_message_tool import SendMessageTool
-from openharness.tools.skill_tool import SkillTool
+from openharness.tools.skill_tool import SkillTool, SkillToolV2
 from openharness.tools.sleep_tool import SleepTool
 from openharness.tools.task_create_tool import TaskCreateTool
 from openharness.tools.task_get_tool import TaskGetTool
@@ -119,55 +119,17 @@ def register_plugin_tools(registry: ToolRegistry, plugin_tools) -> None:
 
 
 def _register_builtin_tools_v2(registry: ToolRegistry, mcp_manager=None) -> None:
-    """v2 copy of the built-in tool registrations (synced manually from
-    create_default_tool_registry on upstream updates)."""
-    for tool in (
-        BashTool(),
-        AskUserQuestionTool(),
-        FileReadTool(),
-        FileWriteTool(),
-        FileEditTool(),
-        NotebookEditTool(),
-        LspTool(),
-        McpAuthTool(),
-        GlobTool(),
-        GrepTool(),
-        ImageToTextTool(),
-        ImageGenerationTool(),
-        SkillTool(),
-        ToolSearchTool(),
-        WebFetchTool(),
-        WebSearchTool(),
-        ConfigTool(),
-        BriefTool(),
-        SleepTool(),
-        EnterWorktreeTool(),
-        ExitWorktreeTool(),
-        TodoWriteTool(),
-        EnterPlanModeTool(),
-        ExitPlanModeTool(),
-        CronCreateTool(),
-        CronListTool(),
-        CronDeleteTool(),
-        CronToggleTool(),
-        RemoteTriggerTool(),
-        TaskCreateTool(),
-        TaskGetTool(),
-        TaskListTool(),
-        TaskStopTool(),
-        TaskOutputTool(),
-        TaskUpdateTool(),
-        AgentTool(),
-        SendMessageTool(),
-        TeamCreateTool(),
-        TeamDeleteTool(),
-    ):
+    """Register built-in tools by reusing :func:`create_default_tool_registry`.
+
+    Only the resource-consuming tools differ: ``SkillToolV2`` / ``AgentToolV2``
+    replace ``SkillTool`` / ``AgentTool`` via same-name registry overrides
+    (dict overwrite preserves the original order).
+    """
+    builtins = create_default_tool_registry(mcp_manager)
+    for tool in builtins.list_tools():
         registry.register(tool)
-    if mcp_manager is not None:
-        registry.register(ListMcpResourcesTool(mcp_manager))
-        registry.register(ReadMcpResourceTool(mcp_manager))
-        for tool_info in mcp_manager.list_tools():
-            registry.register(McpToolAdapter(mcp_manager, tool_info))
+    registry.register(SkillToolV2())
+    registry.register(AgentToolV2())
 
 
 def assemble_tool_registry(

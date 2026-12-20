@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 import logging
 from pathlib import Path
 from typing import Iterable
@@ -409,61 +408,3 @@ def load_skills(
     elif plugins:
         skills.extend(load_skills_from_plugins(plugins))
     return skills
-
-# ---------------------------------------------------------------------------
-# Execution-time cache for the legacy-shaped skill registry entry (phase 5).
-# ---------------------------------------------------------------------------
-
-_SKILL_REGISTRY_CACHE: dict[tuple, SkillRegistry] = {}
-
-
-def _settings_skill_fingerprint(settings) -> str:
-    """Fingerprint the settings fields that affect skill loading."""
-    resolved = settings or load_settings()
-    payload = {
-        "enabled_plugins": dict(getattr(resolved, "enabled_plugins", {}) or {}),
-        "allow_project_skills": getattr(resolved, "allow_project_skills", True),
-        "allow_project_plugins": getattr(resolved, "allow_project_plugins", False),
-        "project_skill_dirs": list(
-            getattr(resolved, "project_skill_dirs", list(_DEFAULT_PROJECT_SKILL_DIRS))
-            or _DEFAULT_PROJECT_SKILL_DIRS
-        ),
-    }
-    return json.dumps(payload, sort_keys=True, default=str)
-
-
-def cached_skill_registry(
-    cwd: str | Path | None = None,
-    *,
-    extra_skill_dirs: Iterable[str | Path] | None = None,
-    extra_plugin_roots: Iterable[str | Path] | None = None,
-    settings=None,
-    include_plugin_tools: bool = True,
-) -> SkillRegistry:
-    """Cached variant of ``load_skill_registry`` (same signature/behavior).
-
-    Process-lifetime cache keyed by the loading inputs (cwd, extra dirs,
-    plugin roots, include_plugin_tools and the settings fields affecting skill
-    loading).  Disk-level changes do not invalidate the cache — hot loading
-    will replace this with snapshot diffing.
-    """
-    key = (
-        str(cwd) if cwd is not None else None,
-        tuple(str(path) for path in (extra_skill_dirs or ())),
-        tuple(str(path) for path in (extra_plugin_roots or ())),
-        include_plugin_tools,
-        _settings_skill_fingerprint(settings),
-    )
-    cached = _SKILL_REGISTRY_CACHE.get(key)
-    if cached is not None:
-        return cached
-    registry = load_skill_registry(
-        cwd,
-        extra_skill_dirs=extra_skill_dirs,
-        extra_plugin_roots=extra_plugin_roots,
-        settings=settings,
-        include_plugin_tools=include_plugin_tools,
-    )
-    _SKILL_REGISTRY_CACHE[key] = registry
-    return registry
-

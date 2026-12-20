@@ -105,6 +105,8 @@ def discover_plugin_manifests(
     from ``settings.enabled_plugins`` / ``enabled_by_default``. Broken
     manifests are skipped (legacy error granularity).
     """
+    if getattr(settings, "bare", False):
+        return []
     _warn_if_project_plugins_disabled(settings, cwd)
     manifests: list[tuple] = []
     for path in _discover_plugin_paths_for_settings(settings, cwd, extra_roots=extra_roots):

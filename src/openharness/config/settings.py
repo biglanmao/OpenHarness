@@ -584,6 +584,9 @@ class Settings(BaseModel):
 
     # Behavior
     system_prompt: str | None = None
+    # CLI-only runtime options (effective settings; default keeps legacy behavior).
+    bare: bool = False
+    session_name: str | None = None
     permission: PermissionSettings = Field(default_factory=PermissionSettings)
     hooks: dict[str, list[HookDefinition]] = Field(default_factory=dict)
     memory: MemorySettings = Field(default_factory=MemorySettings)

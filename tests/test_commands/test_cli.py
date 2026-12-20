@@ -794,3 +794,122 @@ def test_autopilot_list_json(monkeypatch):
     payload = json.loads(result.output)
     assert payload[0]["id"] == "ap-1"
     assert payload[0]["source_ref"] is None
+
+
+def test_cli_main_wires_runtime_options_to_print_mode(monkeypatch):
+    captured = {}
+
+    async def fake_run_print_mode(**kwargs):
+        captured.update(kwargs)
+
+    monkeypatch.setattr("openharness.ui.app.run_print_mode", fake_run_print_mode)
+    monkeypatch.setenv("OPENHARNESS_CONFIG_DIR", "/tmp/openharness-cli-test-config")
+
+    runner = CliRunner()
+    result = runner.invoke(
+        app,
+        [
+            "--print",
+            "hello",
+            "--settings",
+            "{}",
+            "--append-system-prompt",
+            "APPEND",
+            "--allowed-tools",
+            "read_file,bash",
+            "--disallowed-tools",
+            "agent",
+            "--bare",
+            "--mcp-config",
+            "{}",
+            "--verbose",
+            "--name",
+            "demo",
+        ],
+    )
+    assert result.exit_code == 0, result.output
+    assert captured["append_system_prompt"] == "APPEND"
+    assert captured["settings_file"] == "{}"
+    assert captured["allowed_tools"] == ["read_file,bash"]
+    assert captured["disallowed_tools"] == ["agent"]
+    assert captured["bare"] is True
+    assert captured["mcp_config"] == ["{}"]
+    assert captured["verbose"] is True
+    assert captured["session_name"] == "demo"
+
+
+def test_v2_dry_run_applies_settings_mcp_config_permissions_and_append(tmp_path, monkeypatch):
+    monkeypatch.setenv("OPENHARNESS_CONFIG_DIR", str(tmp_path / "config"))
+    monkeypatch.setenv("OPENHARNESS_DATA_DIR", str(tmp_path / "data"))
+    settings_file = tmp_path / "settings.json"
+    settings_file.write_text(
+        json.dumps({"model": "custom-model-xyz", "api_key": "sk-test"}),
+        encoding="utf-8",
+    )
+    mcp_spec = json.dumps(
+        {"mcpServers": {"demo": {"type": "http", "url": "https://example.com/mcp"}}}
+    )
+    preview = cli._build_dry_run_preview_v2(
+        prompt="hi",
+        cwd=str(tmp_path),
+        model=None,
+        max_turns=None,
+        base_url=None,
+        system_prompt=None,
+        append_system_prompt="APPEND-MARK",
+        api_key=None,
+        api_format=None,
+        permission_mode=None,
+        settings_file=str(settings_file),
+        allowed_tools=["read_file, bash"],
+        disallowed_tools=["agent"],
+        mcp_config=[mcp_spec],
+        verbose=True,
+        session_name="demo-session",
+    )
+    assert preview["settings"]["model"] == "custom-model-xyz"
+    assert preview["settings"]["allowed_tools"] == ["read_file", "bash"]
+    assert preview["settings"]["disallowed_tools"] == ["agent"]
+    assert preview["settings"]["verbose"] is True
+    assert preview["settings"]["name"] == "demo-session"
+    assert any(entry["name"] == "demo" for entry in preview["mcp_servers"])
+    assert "APPEND-MARK" in preview["system_prompt_preview"]
+
+    bare_preview = cli._build_dry_run_preview_v2(
+        prompt="hi",
+        cwd=str(tmp_path),
+        model=None,
+        max_turns=None,
+        base_url=None,
+        system_prompt=None,
+        append_system_prompt=None,
+        api_key=None,
+        api_format=None,
+        permission_mode=None,
+        bare=True,
+    )
+    assert bare_preview["settings"]["bare"] is True
+    assert bare_preview["plugins"] == []
+    assert bare_preview["mcp_servers"] == []
+
+
+def test_mcp_list_v2_handles_pydantic_server_configs(tmp_path, monkeypatch):
+    config_dir = tmp_path / "config"
+    config_dir.mkdir(parents=True)
+    (config_dir / "settings.json").write_text(
+        json.dumps(
+            {
+                "mcp_servers": {
+                    "stdio-demo": {"type": "stdio", "command": "echo hi"},
+                    "http-demo": {"type": "http", "url": "https://example.com/mcp"},
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("OPENHARNESS_CONFIG_DIR", str(config_dir))
+    runner = CliRunner()
+    result = runner.invoke(app, ["mcp", "list-v2"])
+    assert result.exit_code == 0, result.output
+    assert "stdio-demo" in result.output
+    assert "http-demo" in result.output

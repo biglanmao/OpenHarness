@@ -35,7 +35,7 @@ from openharness.output_styles import load_output_styles
 from openharness.tasks import get_task_manager
 from openharness.ui.coordinator_drain import drain_coordinator_async_agents
 from openharness.ui.protocol import BackendEvent, FrontendImageAttachment, FrontendRequest, TranscriptItem
-from openharness.ui.runtime import build_runtime, close_runtime, handle_line, start_runtime
+from openharness.ui.runtime import build_runtime, close_runtime, filter_build_runtime_kwargs, handle_line, start_runtime
 from openharness.services.session_backend import SessionBackend
 
 log = logging.getLogger(__name__)
@@ -69,6 +69,18 @@ class BackendHostConfig:
     memory_backend: MemoryCommandBackend | None = None
     include_project_memory: bool = True
     autodream_context: dict[str, object] | None = None
+    settings_file: str | None = None
+    append_system_prompt: str | None = None
+    allowed_tools: tuple[str, ...] | None = None
+    disallowed_tools: tuple[str, ...] | None = None
+    bare: bool = False
+    mcp_config: tuple[str, ...] | None = None
+    verbose: bool = False
+    session_name: str | None = None
+
+
+async def _build_runtime_compat(**kwargs):
+    return await build_runtime(**filter_build_runtime_kwargs(kwargs))
 
 
 class ReactBackendHost:
@@ -91,7 +103,7 @@ class ReactBackendHost:
         self._edit_always_approved = False
 
     async def run(self) -> int:
-        self._bundle = await build_runtime(
+        self._bundle = await _build_runtime_compat(
             model=self._config.model,
             max_turns=self._config.max_turns,
             effort=self._config.effort,
@@ -115,6 +127,14 @@ class ReactBackendHost:
             memory_backend=self._config.memory_backend,
             include_project_memory=self._config.include_project_memory,
             autodream_context=self._config.autodream_context,
+            settings_file=self._config.settings_file,
+            append_system_prompt=self._config.append_system_prompt,
+            allowed_tools=self._config.allowed_tools,
+            disallowed_tools=self._config.disallowed_tools,
+            bare=self._config.bare,
+            mcp_config=self._config.mcp_config,
+            verbose=self._config.verbose,
+            session_name=self._config.session_name,
         )
         await start_runtime(self._bundle)
         await self._emit(
@@ -904,6 +924,14 @@ async def run_backend_host(
     memory_backend: MemoryCommandBackend | None = None,
     include_project_memory: bool = True,
     autodream_context: dict[str, object] | None = None,
+    settings_file: str | None = None,
+    append_system_prompt: str | None = None,
+    allowed_tools: list[str] | None = None,
+    disallowed_tools: list[str] | None = None,
+    bare: bool = False,
+    mcp_config: list[str] | None = None,
+    verbose: bool = False,
+    session_name: str | None = None,
 ) -> int:
     """Run the structured React backend host."""
     if cwd:
@@ -930,6 +958,14 @@ async def run_backend_host(
             memory_backend=memory_backend,
             include_project_memory=include_project_memory,
             autodream_context=autodream_context,
+            settings_file=settings_file,
+            append_system_prompt=append_system_prompt,
+            allowed_tools=tuple(allowed_tools) if allowed_tools is not None else None,
+            disallowed_tools=tuple(disallowed_tools) if disallowed_tools is not None else None,
+            bare=bare,
+            mcp_config=tuple(mcp_config) if mcp_config is not None else None,
+            verbose=verbose,
+            session_name=session_name,
         )
     )
     return await host.run()

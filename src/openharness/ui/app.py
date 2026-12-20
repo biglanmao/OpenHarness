@@ -13,7 +13,7 @@ from openharness.engine.stream_events import StreamEvent
 from openharness.ui.backend_host import run_backend_host
 from openharness.ui.coordinator_drain import drain_coordinator_async_agents
 from openharness.ui.react_launcher import launch_react_tui
-from openharness.ui.runtime import build_runtime, close_runtime, handle_line, start_runtime
+from openharness.ui.runtime import build_runtime, close_runtime, filter_build_runtime_kwargs, handle_line, start_runtime
 
 
 def _decode_task_worker_line(raw: str) -> str:
@@ -37,6 +37,10 @@ def _decode_task_worker_line(raw: str) -> str:
     return stripped
 
 
+async def _build_runtime_compat(**kwargs):
+    return await build_runtime(**filter_build_runtime_kwargs(kwargs))
+
+
 async def run_repl(
     *,
     prompt: str | None = None,
@@ -54,6 +58,14 @@ async def run_repl(
     restore_messages: list[dict] | None = None,
     restore_tool_metadata: dict[str, object] | None = None,
     permission_mode: str | None = None,
+    settings_file: str | None = None,
+    append_system_prompt: str | None = None,
+    allowed_tools: list[str] | None = None,
+    disallowed_tools: list[str] | None = None,
+    bare: bool = False,
+    mcp_config: list[str] | None = None,
+    verbose: bool = False,
+    session_name: str | None = None,
 ) -> None:
     """Run the default OpenHarness interactive application (React TUI)."""
     if backend_only:
@@ -71,6 +83,14 @@ async def run_repl(
             restore_tool_metadata=restore_tool_metadata,
             enforce_max_turns=max_turns is not None,
             permission_mode=permission_mode,
+            settings_file=settings_file,
+            append_system_prompt=append_system_prompt,
+            allowed_tools=allowed_tools,
+            disallowed_tools=disallowed_tools,
+            bare=bare,
+            mcp_config=mcp_config,
+            verbose=verbose,
+            session_name=session_name,
         )
         return
 
@@ -83,9 +103,17 @@ async def run_repl(
         effort=effort,
         base_url=base_url,
         system_prompt=system_prompt,
+        append_system_prompt=append_system_prompt,
         api_key=api_key,
         api_format=api_format,
         permission_mode=permission_mode,
+        settings_file=settings_file,
+        allowed_tools=allowed_tools,
+        disallowed_tools=disallowed_tools,
+        bare=bare,
+        mcp_config=mcp_config,
+        verbose=verbose,
+        session_name=session_name,
     )
     if exit_code != 0:
         raise SystemExit(exit_code)
@@ -103,6 +131,14 @@ async def run_task_worker(
     api_format: str | None = None,
     api_client: SupportsStreamingMessages | None = None,
     permission_mode: str | None = None,
+    settings_file: str | None = None,
+    append_system_prompt: str | None = None,
+    allowed_tools: list[str] | None = None,
+    disallowed_tools: list[str] | None = None,
+    bare: bool = False,
+    mcp_config: list[str] | None = None,
+    verbose: bool = False,
+    session_name: str | None = None,
 ) -> None:
     """Run a stdin-driven headless worker for background agent tasks.
 
@@ -137,7 +173,7 @@ async def run_task_worker(
     async def _clear_output() -> None:
         return None
 
-    bundle = await build_runtime(
+    bundle = await _build_runtime_compat(
         cwd=cwd,
         model=model,
         max_turns=max_turns,
@@ -151,6 +187,14 @@ async def run_task_worker(
         ask_user_prompt=_noop_ask,
         enforce_max_turns=max_turns is not None,
         permission_mode=permission_mode,
+        settings_file=settings_file,
+        append_system_prompt=append_system_prompt,
+        allowed_tools=allowed_tools,
+        disallowed_tools=disallowed_tools,
+        bare=bare,
+        mcp_config=mcp_config,
+        verbose=verbose,
+        session_name=session_name,
     )
     await start_runtime(bundle)
     try:
@@ -191,6 +235,13 @@ async def run_print_mode(
     api_client: SupportsStreamingMessages | None = None,
     permission_mode: str | None = None,
     max_turns: int | None = None,
+    settings_file: str | None = None,
+    allowed_tools: list[str] | None = None,
+    disallowed_tools: list[str] | None = None,
+    bare: bool = False,
+    mcp_config: list[str] | None = None,
+    verbose: bool = False,
+    session_name: str | None = None,
 ) -> None:
     """Non-interactive mode: submit prompt, stream output, exit."""
     from openharness.engine.stream_events import (
@@ -209,7 +260,7 @@ async def run_print_mode(
     async def _noop_ask(question: str) -> str:
         return ""
 
-    bundle = await build_runtime(
+    bundle = await _build_runtime_compat(
         prompt=prompt,
         cwd=cwd,
         model=model,
@@ -217,12 +268,20 @@ async def run_print_mode(
         effort=effort,
         base_url=base_url,
         system_prompt=system_prompt,
+        append_system_prompt=append_system_prompt,
         api_key=api_key,
         api_format=api_format,
         enforce_max_turns=True,
         api_client=api_client,
         permission_prompt=_noop_permission,
         ask_user_prompt=_noop_ask,
+        settings_file=settings_file,
+        allowed_tools=allowed_tools,
+        disallowed_tools=disallowed_tools,
+        bare=bare,
+        mcp_config=mcp_config,
+        verbose=verbose,
+        session_name=session_name,
     )
     await start_runtime(bundle)
 

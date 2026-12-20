@@ -16,6 +16,7 @@ from openharness.utils.fs import atomic_write_text
 
 _PERSISTED_TOOL_METADATA_KEYS = (
     "permission_mode",
+    "session_name",
     "read_file_state",
     "invoked_skills",
     "async_agent_state",

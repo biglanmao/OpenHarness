@@ -21,8 +21,10 @@ from openharness.commands import (
     assemble_command_registry,
     create_default_command_registry,
     lookup_skill_slash_command,
+    lookup_skill_slash_command_v2,
 )
 from openharness.config import get_config_file_path, load_settings
+from openharness.config.cli_options import resolve_effective_settings
 from openharness.engine import QueryEngine
 from openharness.engine.messages import (
     ConversationMessage,
@@ -39,7 +41,9 @@ from openharness.mcp.client import McpClientManager
 from openharness.mcp.config import load_mcp_server_configs
 from openharness.permissions import PermissionChecker
 from openharness.plugins import load_plugins
+from openharness.plugins.types import LoadedPlugin
 from openharness.prompts import build_runtime_system_prompt
+from openharness.prompts.context_v2 import build_runtime_system_prompt_v2
 from openharness.skills.loader import assemble_skill_registry
 from openharness.skills.registry import SkillRegistry
 from openharness.state import AppState, AppStateStore
@@ -61,6 +65,20 @@ EditApprovalPrompt = Callable[[str, str, int, int], Awaitable[str]]
 SystemPrinter = Callable[[str], Awaitable[None]]
 StreamRenderer = Callable[[StreamEvent], Awaitable[None]]
 ClearHandler = Callable[[], Awaitable[None]]
+
+def filter_build_runtime_kwargs(kwargs: dict[str, Any]) -> dict[str, Any]:
+    """Keep only kwargs accepted by the currently bound build_runtime."""
+    import inspect
+
+    try:
+        signature = inspect.signature(build_runtime)
+    except (TypeError, ValueError):
+        return dict(kwargs)
+    params = signature.parameters
+    if any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
+        return dict(kwargs)
+    return {key: value for key, value in kwargs.items() if key in params}
+
 
 
 def _resolve_image_generation_config(settings) -> dict[str, str]:
@@ -144,6 +162,7 @@ class RuntimeBundle:
     external_api_client: bool
     enforce_max_turns: bool = True
     session_id: str = ""
+    session_name: str | None = None
     settings_overrides: dict[str, Any] = field(default_factory=dict)
     session_backend: SessionBackend = DEFAULT_SESSION_BACKEND
     extra_skill_dirs: tuple[str, ...] = ()
@@ -163,7 +182,7 @@ class RuntimeBundle:
         slash command (e.g. ``/fast``) would refresh UI state from disk and
         "snap back" the model/provider to whatever is stored in the config file.
         """
-        return load_settings().merge_cli_overrides(**self.settings_overrides)
+        return resolve_effective_settings(load_settings(), **self.settings_overrides)
 
     def current_plugins(self):
         """Return currently visible plugins for the working tree."""
@@ -204,17 +223,81 @@ class RuntimeBundle:
         return "\n".join(lines)
 
 
+def _path_within(candidate: str | Path, root: str | Path) -> bool:
+    try:
+        return Path(candidate).resolve().is_relative_to(Path(root).resolve())
+    except Exception:
+        return False
+
+
+def _loaded_plugins_from_resources(resources: RuntimeResources) -> list[LoadedPlugin]:
+    """Adapt the v2 resource snapshot back to the legacy LoadedPlugin contract."""
+    plugins: list[LoadedPlugin] = []
+    for manifest, path, enabled in resources.manifests:
+        prefix = f"plugin:{manifest.name}"
+        skills = [
+            skill
+            for skill in resources.skills
+            if getattr(skill, "source", None) == prefix
+        ]
+        commands = [
+            command
+            for command in resources.commands
+            if getattr(command, "source", None) == prefix
+        ]
+        agents = [
+            agent
+            for agent in resources.agents
+            if getattr(agent, "source_path", None) == prefix
+            or (
+                getattr(agent, "base_dir", None)
+                and _path_within(getattr(agent, "base_dir"), path)
+            )
+        ]
+        tools = [
+            tool
+            for tool in resources.tools
+            if getattr(tool, "_plugin_source", None) == prefix
+            or (
+                getattr(tool, "_plugin_base_dir", None)
+                and _path_within(getattr(tool, "_plugin_base_dir"), path)
+            )
+        ]
+        hooks = dict(resources.plugin_hooks.get(manifest.name, {}) or {})
+        mcp_servers = {
+            key[len(manifest.name) + 1 :]: config
+            for key, config in resources.mcp_servers.items()
+            if isinstance(key, str) and key.startswith(f"{manifest.name}:")
+        }
+        plugins.append(
+            LoadedPlugin(
+                manifest=manifest,
+                path=Path(path),
+                enabled=bool(enabled),
+                skills=list(skills),
+                commands=list(commands),
+                agents=agents,
+                tools=list(tools),
+                hooks=hooks,
+                mcp_servers=mcp_servers,
+            )
+        )
+    return plugins
+
+
 class RuntimeBundleV2(RuntimeBundle):
     """RuntimeBundle for the v2 resource-loading chain.
 
-    The resource snapshot supplies plugin/hook summaries; the base class
-    methods stay untouched (legacy behavior).
+    v2-sync: mirrors ``RuntimeBundle.current_plugins`` / ``hook_summary``
+    (migrate upstream changes here). Intentional delta: the resource snapshot
+    (``self.resources``) supplies plugins/hooks and is adapted to
+    ``LoadedPlugin`` for the public ``current_plugins()`` contract.
     """
 
     def current_plugins(self):
         if self.resources is None:
             return super().current_plugins()
-        return list(self.resources.manifests)
+        return _loaded_plugins_from_resources(self.resources)
 
     def hook_summary(self) -> str:
         if self.resources is None:
@@ -222,18 +305,6 @@ class RuntimeBundleV2(RuntimeBundle):
         return load_hook_registry_from_sources(
             self.current_settings(), self.resources.plugin_hooks
         ).summary()
-
-    def plugin_summary(self) -> str:
-        if self.resources is None:
-            return super().plugin_summary()
-        manifests = list(self.resources.manifests)
-        if not manifests:
-            return "No plugins discovered."
-        lines = ["Plugins:"]
-        for manifest, _path, enabled in manifests:
-            state = "enabled" if enabled else "disabled"
-            lines.append(f"- {manifest.name} [{state}] {manifest.description}")
-        return "\n".join(lines)
 
 
 def _resolve_api_client_from_settings(settings) -> SupportsStreamingMessages:
@@ -543,9 +614,25 @@ async def build_runtime_v2(
     memory_backend: MemoryCommandBackend | None = None,
     include_project_memory: bool = True,
     autodream_context: dict[str, object] | None = None,
+    settings_file: str | None = None,
+    append_system_prompt: str | None = None,
+    allowed_tools: Iterable[str] | None = None,
+    disallowed_tools: Iterable[str] | None = None,
+    bare: bool = False,
+    mcp_config: Iterable[str] | None = None,
+    verbose: bool = False,
+    session_name: str | None = None,
     resource_loader: Callable[..., RuntimeResources] | None = None,
 ) -> RuntimeBundle:
-    """Build the shared runtime for an OpenHarness session."""
+    """v2-sync copy of :func:`build_runtime` (migrate upstream changes here).
+
+    Intentional deltas:
+    - accepts ``resource_loader`` and builds from ``RuntimeResources`` products
+      (plugins/skills/hooks/mcp/tools/commands) instead of legacy loaders;
+    - injects ``skill_registry``/``agent_registry`` into engine tool metadata
+      and passes ``skill_registry`` to the runtime system prompt;
+    - assembles tools/commands via v2 entries and returns ``RuntimeBundleV2``.
+    """
     settings_overrides: dict[str, Any] = {
         "model": model,
         "max_turns": max_turns,
@@ -556,11 +643,21 @@ async def build_runtime_v2(
         "api_format": api_format,
         "active_profile": active_profile,
         "permission_mode": permission_mode,
+        "settings_file": settings_file,
+        "append_system_prompt": append_system_prompt,
+        "allowed_tools": list(allowed_tools) if allowed_tools is not None else None,
+        "disallowed_tools": list(disallowed_tools) if disallowed_tools is not None else None,
+        "bare": bare,
+        "mcp_config": list(mcp_config) if mcp_config is not None else None,
+        "verbose": verbose,
+        "session_name": session_name,
     }
-    settings = load_settings().merge_cli_overrides(**settings_overrides)
+    settings = resolve_effective_settings(load_settings(), **settings_overrides)
+    include_project_memory = include_project_memory and not getattr(settings, "bare", False)
     cwd = str(Path(cwd).expanduser().resolve()) if cwd else str(Path.cwd())
     normalized_skill_dirs = tuple(str(Path(path).expanduser().resolve()) for path in (extra_skill_dirs or ()))
     normalized_plugin_roots = tuple(str(Path(path).expanduser().resolve()) for path in (extra_plugin_roots or ()))
+    # v2 delta: consume RuntimeResources products instead of legacy loaders.
     resource_loader_fn = resource_loader or load_resources
     resources = resource_loader_fn(
         settings,
@@ -572,9 +669,11 @@ async def build_runtime_v2(
         resolved_api_client = api_client
     else:
         resolved_api_client = _resolve_api_client_from_settings(settings)
+    # v2 delta: MCP configs come from the resource snapshot.
     mcp_configs = getattr(resources, "mcp_configs", None) or resources.mcp_servers
     mcp_manager = McpClientManager(mcp_configs)
     await mcp_manager.connect_all()
+    # v2 delta: use assembled skill/tool products instead of legacy factories.
     skill_registry = getattr(resources, "skill_registry", None)
     if skill_registry is None:
         skill_registry = assemble_skill_registry(
@@ -611,14 +710,12 @@ async def build_runtime_v2(
             keybindings=load_keybindings(),
         )
     )
-    hook_reloader = HookReloader(get_config_file_path())
+    # v2 delta: hook registry comes from the resource snapshot.
     hook_registry = getattr(resources, "hook_registry", None)
     if hook_registry is None:
         hook_registry = load_hook_registry_from_sources(settings, resources.plugin_hooks)
     hook_executor = HookExecutor(
-        hook_reloader.current_registry()
-        if api_client is None
-        else hook_registry,
+        hook_registry,
         HookExecutionContext(
             cwd=Path(cwd).resolve(),
             api_client=resolved_api_client,
@@ -626,7 +723,7 @@ async def build_runtime_v2(
         ),
     )
     engine_max_turns = settings.max_turns if (enforce_max_turns or max_turns is not None) else None
-    system_prompt_text = build_runtime_system_prompt(
+    system_prompt_text = build_runtime_system_prompt_v2(
         settings,
         cwd=cwd,
         latest_user_prompt=prompt,
@@ -683,7 +780,10 @@ async def build_runtime_v2(
             "bridge_manager": bridge_manager,
             "extra_skill_dirs": normalized_skill_dirs,
             "extra_plugin_roots": normalized_plugin_roots,
+            "skill_registry": skill_registry,  # v2 delta: injected registries
+            "agent_registry": getattr(resources, "agent_registry", None),
             "session_id": session_id,
+            "session_name": settings.session_name,
             "edit_approval_prompt": edit_approval_prompt,
             "vision_model_config": _resolve_vision_config(settings),
             "image_generation_config": _resolve_image_generation_config(settings),
@@ -705,6 +805,7 @@ async def build_runtime_v2(
 
         await start_docker_sandbox(settings, session_id, Path(cwd))
 
+    # v2 delta: v2 bundle carries the resource snapshot and skill registry.
     return RuntimeBundleV2(
         api_client=resolved_api_client,
         cwd=cwd,
@@ -720,6 +821,7 @@ async def build_runtime_v2(
         external_api_client=api_client is not None,
         enforce_max_turns=enforce_max_turns or max_turns is not None,
         session_id=session_id,
+        session_name=settings.session_name,
         settings_overrides=settings_overrides,
         session_backend=session_backend or DEFAULT_SESSION_BACKEND,
         extra_skill_dirs=normalized_skill_dirs,
@@ -880,7 +982,9 @@ def refresh_runtime_client(bundle: RuntimeBundle) -> None:
 
 
 def refresh_runtime_client_v2(bundle: RuntimeBundle) -> None:
-    """v2 variant of :func:`refresh_runtime_client`: injects the assembled skill registry."""
+    """v2-sync copy of :func:`refresh_runtime_client` (migrate upstream changes
+    here). Intentional delta: passes ``bundle.skill_registry`` to
+    ``build_runtime_system_prompt``."""
     settings = bundle.current_settings()
     if not bundle.external_api_client:
         bundle.api_client = _resolve_api_client_from_settings(settings)
@@ -892,7 +996,7 @@ def refresh_runtime_client_v2(bundle: RuntimeBundle) -> None:
     bundle.engine.set_model(settings.model)
     bundle.engine.set_effort(settings.effort)
     bundle.engine.set_permission_checker(PermissionChecker(settings.permission))
-    system_prompt = build_runtime_system_prompt(
+    system_prompt = build_runtime_system_prompt_v2(
         settings,
         cwd=bundle.cwd,
         latest_user_prompt=_last_user_text(bundle.engine.messages),
@@ -915,6 +1019,11 @@ async def handle_line(
     user_message: ConversationMessage | None = None,
 ) -> bool:
     """Handle one submitted line for either headless or TUI rendering."""
+    prompt_builder = (
+        build_runtime_system_prompt_v2
+        if bundle.resources is not None
+        else build_runtime_system_prompt
+    )
     if not bundle.external_api_client:
         if bundle.resources is not None:
             bundle.hook_executor.update_registry(
@@ -939,10 +1048,16 @@ async def handle_line(
         extra_plugin_roots=bundle.extra_plugin_roots,
         memory_backend=bundle.memory_backend,
         include_project_memory=bundle.include_project_memory,
+        settings=bundle.current_settings(),
     )
-    parsed = None if user_message is not None else (
-        bundle.commands.lookup(line) or lookup_skill_slash_command(line, command_context)
-    )
+    if bundle.resources is not None:
+        parsed = None if user_message is not None else (
+            bundle.commands.lookup(line) or lookup_skill_slash_command_v2(line, command_context)
+        )
+    else:
+        parsed = None if user_message is not None else (
+            bundle.commands.lookup(line) or lookup_skill_slash_command(line, command_context)
+        )
     if parsed is not None:
         command, args = parsed
         result = await command.handler(
@@ -964,7 +1079,7 @@ async def handle_line(
                 bundle.engine.set_model(result.submit_model)
             settings = bundle.current_settings()
             submit_prompt = result.submit_prompt
-            system_prompt = build_runtime_system_prompt(
+            system_prompt = prompt_builder(
                 settings,
                 cwd=bundle.cwd,
                 latest_user_prompt=submit_prompt,
@@ -998,7 +1113,7 @@ async def handle_line(
             settings = bundle.current_settings()
             if bundle.enforce_max_turns:
                 bundle.engine.set_max_turns(settings.max_turns)
-            system_prompt = build_runtime_system_prompt(
+            system_prompt = prompt_builder(
                 settings,
                 cwd=bundle.cwd,
                 latest_user_prompt=_last_user_text(bundle.engine.messages),
@@ -1033,7 +1148,7 @@ async def handle_line(
     if bundle.enforce_max_turns:
         bundle.engine.set_max_turns(settings.max_turns)
     latest_user_prompt = line or (user_message.text if user_message is not None else "")
-    system_prompt = build_runtime_system_prompt(
+    system_prompt = prompt_builder(
         settings,
         cwd=bundle.cwd,
         latest_user_prompt=latest_user_prompt,

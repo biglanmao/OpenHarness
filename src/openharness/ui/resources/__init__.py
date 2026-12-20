@@ -17,7 +17,6 @@ each resource domain's own loaders.  Resource kinds are extensible through
 from __future__ import annotations
 
 import logging
-import os
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Iterable
@@ -53,15 +52,10 @@ from openharness.ui.resources.registry import (
 
 logger = logging.getLogger(__name__)
 
-#: User-set environment switch for the new (v2) resource-loading chain.
-#: Code never sets or defaults this variable; the user/operator sets it per
-#: process. Unset (default) means every entry point keeps the legacy chain.
-_ENV_V2_SWITCH = "OPENHARNESS_RESOURCE_V2"
-
-
-def v2_enabled() -> bool:
-    """Return True when the user opted into the v2 resource-loading chain."""
-    return os.environ.get(_ENV_V2_SWITCH, "").strip().lower() in {"1", "true", "yes"}
+#: Canonical switch lives in :mod:`openharness.config.resource_version`;
+#: re-exported here for existing callers.
+from openharness.config.resource_version import ENV_V2_SWITCH as _ENV_V2_SWITCH
+from openharness.config.resource_version import v2_enabled
 
 
 #: Explicit product attributes kept for built-in resource kinds.
@@ -124,9 +118,18 @@ class RuntimeResources:
         ``source`` marker.
         """
         if kind in ("skills", "commands", "agents", "tools"):
-            getattr(self, kind).append(item)
+            raw_list = getattr(self, kind)
+            raw_list.append(item)
+            if kind in ("commands", "tools"):
+                product = self.products.get(kind)
+                if isinstance(product, list) and product is not raw_list:
+                    product.append(item)
         else:
-            self.extra_resources.setdefault(kind, []).append(item)
+            items = self.extra_resources.setdefault(kind, [])
+            items.append(item)
+            product = self.products.get(kind)
+            if isinstance(product, list) and product is not items:
+                product.append(item)
 
         if kind == "skills" and self.skill_registry is not None:
             try:

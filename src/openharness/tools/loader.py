@@ -97,12 +97,20 @@ def discover_tool_specs(
 
 
 def instantiate_tool_spec(tool_spec: ToolSpec):
-    """Instantiate a ``ToolSpec`` at registration time (deferred from discovery)."""
+    """Instantiate a ``ToolSpec`` at registration time (deferred from discovery).
+
+    The instance carries the spec provenance as dynamic attributes
+    (``_plugin_source`` / ``_plugin_base_dir``) so consumers can group tools
+    back to their origin plugin without re-discovering them.
+    """
     module = sys.modules.get(tool_spec.module_name)
     if module is None:
         raise RuntimeError(f"Tool module not loaded: {tool_spec.module_name}")
     cls = getattr(module, tool_spec.entry_point)
-    return cls()
+    tool = cls()
+    setattr(tool, "_plugin_source", tool_spec.source)
+    setattr(tool, "_plugin_base_dir", tool_spec.base_dir)
+    return tool
 
 
 # ---------------------------------------------------------------------------
