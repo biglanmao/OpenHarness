@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import logging
 from pathlib import Path
 from typing import Iterable
@@ -82,39 +83,43 @@ def load_skill_registry(
     return registry
 
 
-def build_skill_registry(
+def build_skill_registry(skills: Iterable[SkillDefinition]) -> SkillRegistry:
+    """Pure registration layer: register tagged skill objects into a SkillRegistry.
+
+    No loading or source handling here — registration order is whatever order
+    ``skills`` was assembled in (bundled -> user -> extra -> project -> plugin
+    for the full-source path; last writer wins for the same name).
+    """
+    registry = SkillRegistry()
+    for skill in skills or ():
+        registry.register(skill)
+    return registry
+
+
+def assemble_skill_registry(
     cwd: str | Path | None = None,
     *,
     extra_skill_dirs: Iterable[str | Path] | None = None,
     settings=None,
+    plugins=None,
     plugin_skills: Iterable[SkillDefinition] | None = None,
 ) -> SkillRegistry:
-    """Assemble a SkillRegistry from non-plugin sources plus pre-loaded plugin skills.
+    """One-step entry: load all skill forms and register them.
 
-    New loading path (framework refactor): plugin skills come from the resource
-    set (``RuntimeResources.skills`` / ``load_skills_from_plugins``); this
-    builder performs no plugin discovery or legacy plugin loading.
+    Forms in registration order: bundled -> user -> extra -> project ->
+    plugin.  ``plugins`` (manifests) loads plugin skills itself; when
+    ``plugin_skills`` is provided it is used instead (skip plugin loading).
     """
-    registry = SkillRegistry()
-    for skill in get_bundled_skills():
-        registry.register(skill)
-    for skill in load_user_skills():
-        registry.register(skill)
-    for skill in load_skills_from_dirs(extra_skill_dirs, source="user"):
-        registry.register(skill)
-
-    resolved_settings = settings or load_settings()
-    if cwd is not None and getattr(resolved_settings, "allow_project_skills", True):
-        project_dirs = discover_project_skill_dirs(
-            cwd,
-            getattr(resolved_settings, "project_skill_dirs", list(_DEFAULT_PROJECT_SKILL_DIRS)),
+    return build_skill_registry(
+        load_skills(
+            None,
+            plugins=plugins,
+            cwd=cwd,
+            extra_skill_dirs=extra_skill_dirs,
+            settings=settings,
+            plugin_skills=plugin_skills,
         )
-        for skill in load_skills_from_dirs(project_dirs, source="project", create_missing=False):
-            registry.register(skill)
-
-    for skill in plugin_skills or ():
-        registry.register(skill)
-    return registry
+    )
 
 
 def load_user_skills() -> list[SkillDefinition]:
@@ -369,13 +374,96 @@ def load_skills(
     *,
     source: str = "user",
     create_missing: bool = True,
+    cwd: str | Path | None = None,
+    extra_skill_dirs: Iterable[str | Path] | None = None,
+    settings=None,
+    plugin_skills: Iterable[SkillDefinition] | None = None,
 ) -> list[SkillDefinition]:
-    """Load skills from directories and/or plugin manifests."""
+    """Unified loading entry: assemble tagged skill objects from every form.
+
+    Order: bundled -> user -> extra -> project -> plugin (registration order
+    decides same-name priority; last wins).  Any form is optional.  When
+    ``plugin_skills`` is provided it is used instead of loading from
+    ``plugins``.
+    """
     skills: list[SkillDefinition] = []
+    skills.extend(get_bundled_skills())
+    skills.extend(load_skills_from_dirs(get_user_skill_dirs(), source="user"))
     if dirs:
         if isinstance(dirs, (str, Path)):
             dirs = [dirs]
         skills.extend(load_skills_from_dirs(dirs, source=source, create_missing=create_missing))
-    if plugins:
+    if extra_skill_dirs:
+        skills.extend(load_skills_from_dirs(extra_skill_dirs, source="user"))
+
+    resolved_settings = settings or load_settings()
+    if cwd is not None and getattr(resolved_settings, "allow_project_skills", True):
+        project_dirs = discover_project_skill_dirs(
+            cwd,
+            getattr(resolved_settings, "project_skill_dirs", list(_DEFAULT_PROJECT_SKILL_DIRS)),
+        )
+        skills.extend(load_skills_from_dirs(project_dirs, source="project", create_missing=False))
+
+    if plugin_skills is not None:
+        skills.extend(plugin_skills)
+    elif plugins:
         skills.extend(load_skills_from_plugins(plugins))
     return skills
+
+# ---------------------------------------------------------------------------
+# Execution-time cache for the legacy-shaped skill registry entry (phase 5).
+# ---------------------------------------------------------------------------
+
+_SKILL_REGISTRY_CACHE: dict[tuple, SkillRegistry] = {}
+
+
+def _settings_skill_fingerprint(settings) -> str:
+    """Fingerprint the settings fields that affect skill loading."""
+    resolved = settings or load_settings()
+    payload = {
+        "enabled_plugins": dict(getattr(resolved, "enabled_plugins", {}) or {}),
+        "allow_project_skills": getattr(resolved, "allow_project_skills", True),
+        "allow_project_plugins": getattr(resolved, "allow_project_plugins", False),
+        "project_skill_dirs": list(
+            getattr(resolved, "project_skill_dirs", list(_DEFAULT_PROJECT_SKILL_DIRS))
+            or _DEFAULT_PROJECT_SKILL_DIRS
+        ),
+    }
+    return json.dumps(payload, sort_keys=True, default=str)
+
+
+def cached_skill_registry(
+    cwd: str | Path | None = None,
+    *,
+    extra_skill_dirs: Iterable[str | Path] | None = None,
+    extra_plugin_roots: Iterable[str | Path] | None = None,
+    settings=None,
+    include_plugin_tools: bool = True,
+) -> SkillRegistry:
+    """Cached variant of ``load_skill_registry`` (same signature/behavior).
+
+    Process-lifetime cache keyed by the loading inputs (cwd, extra dirs,
+    plugin roots, include_plugin_tools and the settings fields affecting skill
+    loading).  Disk-level changes do not invalidate the cache — hot loading
+    will replace this with snapshot diffing.
+    """
+    key = (
+        str(cwd) if cwd is not None else None,
+        tuple(str(path) for path in (extra_skill_dirs or ())),
+        tuple(str(path) for path in (extra_plugin_roots or ())),
+        include_plugin_tools,
+        _settings_skill_fingerprint(settings),
+    )
+    cached = _SKILL_REGISTRY_CACHE.get(key)
+    if cached is not None:
+        return cached
+    registry = load_skill_registry(
+        cwd,
+        extra_skill_dirs=extra_skill_dirs,
+        extra_plugin_roots=extra_plugin_roots,
+        settings=settings,
+        include_plugin_tools=include_plugin_tools,
+    )
+    _SKILL_REGISTRY_CACHE[key] = registry
+    return registry
+

@@ -623,7 +623,7 @@ def _build_dry_run_preview_v2(
     from openharness.commands import create_default_command_registry
     from openharness.config import get_config_file_path, load_settings
     from openharness.prompts.context import build_runtime_system_prompt
-    from openharness.skills.loader import build_skill_registry
+    from openharness.skills.loader import assemble_skill_registry
     from openharness.tools import create_default_tool_registry
     from openharness.ui.runtime import (
         _plugin_mcp_configs,
@@ -647,7 +647,7 @@ def _build_dry_run_preview_v2(
     profile_name, profile = settings.resolve_profile()
 
     resources = load_resources(settings, resolved_cwd, include_tools=False)
-    skill_registry = build_skill_registry(resolved_cwd, settings=settings, plugin_skills=resources.skills)
+    skill_registry = getattr(resources, "skill_registry", None) or assemble_skill_registry(resolved_cwd, settings=settings, plugin_skills=resources.skills)
     command_registry = create_default_command_registry(plugin_commands=resources.commands)
     command_match = command_registry.lookup(prompt) if prompt else None
     skills = skill_registry.list_skills()

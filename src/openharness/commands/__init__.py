@@ -6,6 +6,7 @@ from openharness.commands.registry import (
     CommandResult,
     MemoryCommandBackend,
     SlashCommand,
+    assemble_command_registry,
     create_default_command_registry,
     lookup_skill_slash_command,
 )
@@ -16,6 +17,7 @@ __all__ = [
     "CommandResult",
     "MemoryCommandBackend",
     "SlashCommand",
+    "assemble_command_registry",
     "create_default_command_registry",
     "lookup_skill_slash_command",
 ]

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from pydantic import BaseModel, Field
 
-from openharness.skills import load_skill_registry
+from openharness.skills.loader import cached_skill_registry
 from openharness.tools.base import BaseTool, ToolExecutionContext, ToolResult
 
 
@@ -26,7 +26,7 @@ class SkillTool(BaseTool):
         return True
 
     async def execute(self, arguments: SkillToolInput, context: ToolExecutionContext) -> ToolResult:
-        registry = load_skill_registry(
+        registry = cached_skill_registry(
             context.cwd,
             extra_skill_dirs=context.metadata.get("extra_skill_dirs"),
             extra_plugin_roots=context.metadata.get("extra_plugin_roots"),

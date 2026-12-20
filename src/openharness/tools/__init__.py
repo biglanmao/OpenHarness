@@ -105,3 +105,85 @@ __all__ = [
     "ToolResult",
     "create_default_tool_registry",
 ]
+
+
+# ---------------------------------------------------------------------------
+# v2 one-step tool-registry entry (independent copy; legacy untouched)
+# ---------------------------------------------------------------------------
+
+
+def register_plugin_tools(registry: ToolRegistry, plugin_tools) -> None:
+    """Pure registration: register already instantiated plugin tools."""
+    for tool in plugin_tools or ():
+        registry.register(tool)
+
+
+def _register_builtin_tools_v2(registry: ToolRegistry, mcp_manager=None) -> None:
+    """v2 copy of the built-in tool registrations (synced manually from
+    create_default_tool_registry on upstream updates)."""
+    for tool in (
+        BashTool(),
+        AskUserQuestionTool(),
+        FileReadTool(),
+        FileWriteTool(),
+        FileEditTool(),
+        NotebookEditTool(),
+        LspTool(),
+        McpAuthTool(),
+        GlobTool(),
+        GrepTool(),
+        ImageToTextTool(),
+        ImageGenerationTool(),
+        SkillTool(),
+        ToolSearchTool(),
+        WebFetchTool(),
+        WebSearchTool(),
+        ConfigTool(),
+        BriefTool(),
+        SleepTool(),
+        EnterWorktreeTool(),
+        ExitWorktreeTool(),
+        TodoWriteTool(),
+        EnterPlanModeTool(),
+        ExitPlanModeTool(),
+        CronCreateTool(),
+        CronListTool(),
+        CronDeleteTool(),
+        CronToggleTool(),
+        RemoteTriggerTool(),
+        TaskCreateTool(),
+        TaskGetTool(),
+        TaskListTool(),
+        TaskStopTool(),
+        TaskOutputTool(),
+        TaskUpdateTool(),
+        AgentTool(),
+        SendMessageTool(),
+        TeamCreateTool(),
+        TeamDeleteTool(),
+    ):
+        registry.register(tool)
+    if mcp_manager is not None:
+        registry.register(ListMcpResourcesTool(mcp_manager))
+        registry.register(ReadMcpResourceTool(mcp_manager))
+        for tool_info in mcp_manager.list_tools():
+            registry.register(McpToolAdapter(mcp_manager, tool_info))
+
+
+def assemble_tool_registry(
+    mcp_manager=None,
+    *,
+    plugin_tools=None,
+    dirs=None,
+    plugins=None,
+) -> ToolRegistry:
+    """v2 one-step entry: built-in tools + plugin tools (instances or loaded
+    from dirs/plugins forms)."""
+    registry = ToolRegistry()
+    _register_builtin_tools_v2(registry, mcp_manager)
+    if plugin_tools is None and (dirs or plugins):
+        from openharness.tools.loader import load_tools
+
+        plugin_tools = load_tools(dirs=dirs, plugins=plugins)
+    register_plugin_tools(registry, plugin_tools)
+    return registry

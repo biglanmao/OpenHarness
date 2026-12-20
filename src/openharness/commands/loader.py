@@ -102,11 +102,8 @@ def _command_name_from_file(file_path: Path, base_dir: Path, plugin_name: str) -
         command_base_name = file_path.stem
         relative_path = file_path.parent.relative_to(base_dir)
     namespace = ":".join(part for part in relative_path.parts if part and part != ".")
-    return (
-        f"{plugin_name}:{namespace}:{command_base_name}"
-        if namespace
-        else f"{plugin_name}:{command_base_name}"
-    )
+    parts = [part for part in (plugin_name, namespace, command_base_name) if part]
+    return ":".join(parts)
 
 
 def _coerce_path_list(raw: Any) -> list[str]:
@@ -343,3 +340,64 @@ def load_commands_from_plugins(plugins) -> list[PluginCommandDefinition]:
             )
         )
     return commands
+
+
+# ---------------------------------------------------------------------------
+# Three-layer commands (load -> build -> assemble), mirroring skills/hooks.
+# These cover the command-definition path only (plugin/builtin-command
+# definitions); slash-command registry assembly including built-ins and
+# skill-derived commands stays in create_default_command_registry for now.
+# ---------------------------------------------------------------------------
+
+
+def load_commands_all(
+    dirs=None,
+    plugins=None,
+    *,
+    source: str = "user",
+) -> list[PluginCommandDefinition]:
+    """Unified intermediate: assemble tagged command definitions from all forms.
+
+    Any form is optional; order is dirs -> plugins. ``dirs`` entries are
+    loaded via ``load_commands`` with an empty namespace (plain directory
+    form); plugins go through ``load_commands_from_plugins``.
+    """
+    commands: list[PluginCommandDefinition] = []
+    if dirs:
+        if isinstance(dirs, (str, Path)):
+            dirs = [dirs]
+        for directory in dirs:
+            commands.extend(
+                load_commands(
+                    Path(str(directory)),
+                    plugin_name="",
+                    commands_spec=None,
+                    default_dir=".",
+                    source=source,
+                )
+            )
+    if plugins:
+        commands.extend(load_commands_from_plugins(plugins))
+    return commands
+
+
+def _select_user_invocable_commands(commands) -> list[PluginCommandDefinition]:
+    """Pure normalization step for command definitions.
+
+    Returns only user-invocable command definitions (the filter applied when
+    registering plugin commands); kept separate so callers can filter/merge
+    the intermediate before handing it to the command registry assembly.
+    """
+    return [command for command in (commands or ()) if getattr(command, "user_invocable", True)]
+
+
+def assemble_command_definitions(
+    dirs=None,
+    plugins=None,
+    *,
+    source: str = "user",
+) -> list[PluginCommandDefinition]:
+    """One-step entry for the command-definition path: load and normalize."""
+    return _select_user_invocable_commands(
+        load_commands_all(dirs=dirs, plugins=plugins, source=source)
+    )

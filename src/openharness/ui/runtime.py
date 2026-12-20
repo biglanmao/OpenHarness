@@ -18,6 +18,7 @@ from openharness.commands import (
     CommandContext,
     CommandResult,
     MemoryCommandBackend,
+    assemble_command_registry,
     create_default_command_registry,
     lookup_skill_slash_command,
 )
@@ -39,11 +40,11 @@ from openharness.mcp.config import load_mcp_server_configs
 from openharness.permissions import PermissionChecker
 from openharness.plugins import load_plugins
 from openharness.prompts import build_runtime_system_prompt
-from openharness.skills.loader import build_skill_registry
+from openharness.skills.loader import assemble_skill_registry
 from openharness.skills.registry import SkillRegistry
 from openharness.state import AppState, AppStateStore
 from openharness.services.session_backend import DEFAULT_SESSION_BACKEND, SessionBackend
-from openharness.tools import ToolRegistry, create_default_tool_registry
+from openharness.tools import ToolRegistry, assemble_tool_registry, create_default_tool_registry
 from openharness.ui.resources import (
     RuntimeResources,
     _plugin_mcp_configs,
@@ -571,18 +572,18 @@ async def build_runtime_v2(
         resolved_api_client = api_client
     else:
         resolved_api_client = _resolve_api_client_from_settings(settings)
-    mcp_manager = McpClientManager(resources.mcp_servers)
+    mcp_configs = getattr(resources, "mcp_configs", None) or resources.mcp_servers
+    mcp_manager = McpClientManager(mcp_configs)
     await mcp_manager.connect_all()
-    skill_registry = build_skill_registry(
-        cwd,
-        extra_skill_dirs=normalized_skill_dirs,
-        settings=settings,
-        plugin_skills=resources.skills,
-    )
-    tool_registry = create_default_tool_registry(mcp_manager)
-    # Register plugin-provided tools (already instantiated by the tools domain)
-    for tool in resources.tools:
-        tool_registry.register(tool)
+    skill_registry = getattr(resources, "skill_registry", None)
+    if skill_registry is None:
+        skill_registry = assemble_skill_registry(
+            cwd,
+            extra_skill_dirs=normalized_skill_dirs,
+            settings=settings,
+            plugin_skills=resources.skills,
+        )
+    tool_registry = assemble_tool_registry(mcp_manager, plugin_tools=resources.tools)
     provider = detect_provider(settings)
     bridge_manager = get_bridge_manager()
     app_state = AppStateStore(
@@ -611,10 +612,13 @@ async def build_runtime_v2(
         )
     )
     hook_reloader = HookReloader(get_config_file_path())
+    hook_registry = getattr(resources, "hook_registry", None)
+    if hook_registry is None:
+        hook_registry = load_hook_registry_from_sources(settings, resources.plugin_hooks)
     hook_executor = HookExecutor(
         hook_reloader.current_registry()
         if api_client is None
-        else load_hook_registry_from_sources(settings, resources.plugin_hooks),
+        else hook_registry,
         HookExecutionContext(
             cwd=Path(cwd).resolve(),
             api_client=resolved_api_client,
@@ -709,7 +713,7 @@ async def build_runtime_v2(
         app_state=app_state,
         hook_executor=hook_executor,
         engine=engine,
-        commands=create_default_command_registry(
+        commands=assemble_command_registry(
             plugin_commands=resources.commands,
             skill_registry=skill_registry,
         ),

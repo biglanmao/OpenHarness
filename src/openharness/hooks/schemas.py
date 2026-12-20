@@ -11,6 +11,8 @@ class CommandHookDefinition(BaseModel):
     """A hook that executes a shell command."""
 
     type: Literal["command"] = "command"
+    source: str = "settings"
+    base_dir: str | None = None
     command: str
     timeout_seconds: int = Field(default=30, ge=1, le=600)
     matcher: str | None = None
@@ -23,6 +25,8 @@ class PromptHookDefinition(BaseModel):
     """A hook that asks the model to validate a condition."""
 
     type: Literal["prompt"] = "prompt"
+    source: str = "settings"
+    base_dir: str | None = None
     prompt: str
     model: str | None = None
     timeout_seconds: int = Field(default=30, ge=1, le=600)
@@ -36,6 +40,8 @@ class HttpHookDefinition(BaseModel):
     """A hook that POSTs the event payload to an HTTP endpoint."""
 
     type: Literal["http"] = "http"
+    source: str = "settings"
+    base_dir: str | None = None
     url: str
     headers: dict[str, str] = Field(default_factory=dict)
     timeout_seconds: int = Field(default=30, ge=1, le=600)
@@ -49,6 +55,8 @@ class AgentHookDefinition(BaseModel):
     """A hook that performs a deeper model-based validation."""
 
     type: Literal["agent"] = "agent"
+    source: str = "settings"
+    base_dir: str | None = None
     prompt: str
     model: str | None = None
     timeout_seconds: int = Field(default=60, ge=1, le=1200)

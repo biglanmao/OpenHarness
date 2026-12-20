@@ -134,6 +134,7 @@ class AgentDefinition(BaseModel):
     permissions: list[str] = Field(default_factory=list)  # extra permission rules
     subagent_type: str = "general-purpose"  # routing key used by the harness
     source: Literal["builtin", "user", "plugin"] = "builtin"
+    source_path: str | None = None  # detailed origin on the new path (e.g. "plugin:<name>"); legacy code never sets it
 
 
 # ---------------------------------------------------------------------------
@@ -1239,32 +1240,97 @@ register_plugin_field("agents", default=None, slots=_agents_field_slots)
 
 
 def load_agents_from_plugins(plugins) -> list[AgentDefinition]:
-    """Load agent definitions contributed by plugin manifests."""
+    """Load agent definitions contributed by plugin manifests.
+
+    Each agent keeps the legacy ``source="plugin"`` and additionally gets
+    ``source_path="plugin:<name>"`` (additive provenance field).
+    """
     agents: list[AgentDefinition] = []
     for manifest in plugins or ():
         plugin_root = getattr(manifest, "plugin_root", None)
         if plugin_root is None:
             continue
         slots = getattr(manifest, "slots", None) or {}
-        agents.extend(
-            load_plugin_agents(
-                Path(str(plugin_root)),
-                plugin_name=manifest.name,
-                agents_spec=slots.get("agents", []),
-                source="plugin",
-            )
+        plugin_agents = load_plugin_agents(
+            Path(str(plugin_root)),
+            plugin_name=manifest.name,
+            agents_spec=slots.get("agents", []),
+            source="plugin",
         )
+        for agent in plugin_agents:
+            agents.append(
+                agent.model_copy(update={"source_path": f"plugin:{manifest.name}"})
+                if hasattr(agent, "model_copy")
+                else agent
+            )
     return agents
 
 
-def load_agents(dirs=None, plugins=None) -> list[AgentDefinition]:
-    """Unified agents entry: directories and/or plugin manifests."""
+def load_agents(dirs=None, plugins=None, *, plugin_agents=None) -> list[AgentDefinition]:
+    """Unified intermediate: assemble tagged agent objects from every form.
+
+    Order: builtin -> user -> dirs -> plugin. ``plugin_agents`` (already
+    loaded) skips plugin loading when provided; plugin agents keep the legacy
+    source value and get source_path="plugin:<name>".
+    """
     agents: list[AgentDefinition] = []
+    agents.extend(get_builtin_agent_definitions())
+    agents.extend(load_agents_dir(_get_user_agents_dir()))
     if dirs:
         if isinstance(dirs, (str, Path)):
             dirs = [dirs]
         for directory in dirs:
             agents.extend(load_agents_dir(Path(str(directory))))
-    if plugins:
+    if plugin_agents is not None:
+        agents.extend(plugin_agents)
+    elif plugins:
         agents.extend(load_agents_from_plugins(plugins))
     return agents
+
+
+# ---------------------------------------------------------------------------
+# Agent registry product (all sources: builtin + user + plugin agents)
+# ---------------------------------------------------------------------------
+
+
+class AgentRegistry:
+    """Lookup container for all agent definitions (builtin/user/plugin)."""
+
+    def __init__(self) -> None:
+        self._agents: dict[str, AgentDefinition] = {}
+
+    def register(self, agent: AgentDefinition) -> None:
+        """Register (or override) one agent definition by name."""
+        self._agents[agent.name] = agent
+
+    def get(self, name: str) -> AgentDefinition | None:
+        """Return the agent definition for *name*, or None."""
+        return self._agents.get(name)
+
+    def list_agents(self) -> list[AgentDefinition]:
+        """Return all agent definitions sorted by name."""
+        return sorted(self._agents.values(), key=lambda agent: agent.name)
+
+
+def build_agent_registry(agents=None) -> AgentRegistry:
+    """Pure registration layer: register tagged agent objects into an AgentRegistry.
+
+    No loading or source handling here — registration order is whatever order
+    ``agents`` was assembled in (builtin -> user -> plugin for the full path;
+    last writer wins for the same name).
+    """
+    registry = AgentRegistry()
+    for agent in agents or ():
+        if isinstance(agent, AgentDefinition):
+            registry.register(agent)
+    return registry
+
+
+# ---------------------------------------------------------------------------
+# Three-layer agents loading (load -> build -> assemble), mirroring skills/hooks
+# ---------------------------------------------------------------------------
+
+
+def assemble_agent_registry(dirs=None, plugins=None, *, plugin_agents=None) -> AgentRegistry:
+    """One-step entry: load all agent forms and register them."""
+    return build_agent_registry(load_agents(dirs=dirs, plugins=plugins, plugin_agents=plugin_agents))
