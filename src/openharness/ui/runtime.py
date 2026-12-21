@@ -48,7 +48,8 @@ from openharness.skills.loader import assemble_skill_registry
 from openharness.skills.registry import SkillRegistry
 from openharness.state import AppState, AppStateStore
 from openharness.services.session_backend import DEFAULT_SESSION_BACKEND, SessionBackend
-from openharness.tools import ToolRegistry, assemble_tool_registry, create_default_tool_registry
+from openharness.tools import ToolRegistry, create_default_tool_registry
+from openharness.tools import assemble_tool_registry
 from openharness.ui.resources import (
     RuntimeResources,
     _plugin_mcp_configs,
@@ -1020,14 +1021,9 @@ async def handle_line(
 ) -> bool:
     """Handle one submitted line for either headless or TUI rendering."""
     if not bundle.external_api_client:
-        if bundle.resources is not None:
-            bundle.hook_executor.update_registry(
-                load_hook_registry_from_sources(bundle.current_settings(), bundle.resources.plugin_hooks)
-            )
-        else:
-            bundle.hook_executor.update_registry(
-                load_hook_registry(bundle.current_settings(), bundle.current_plugins())
-            )
+        bundle.hook_executor.update_registry(
+            load_hook_registry(bundle.current_settings(), bundle.current_plugins())
+        )
 
     command_context = CommandContext(
         engine=bundle.engine,
@@ -1057,10 +1053,7 @@ async def handle_line(
             bundle.session_id = result.resumed_session_id
             bundle.engine.tool_metadata["session_id"] = result.resumed_session_id
         if result.refresh_runtime:
-            if bundle.resources is not None:
-                refresh_runtime_client_v2(bundle)
-            else:
-                refresh_runtime_client(bundle)
+            refresh_runtime_client(bundle)
         await _render_command_result(result, print_system, clear_output, render_event)
         if result.submit_prompt is not None:
             original_model = bundle.engine.model
@@ -1075,7 +1068,6 @@ async def handle_line(
                 extra_skill_dirs=bundle.extra_skill_dirs,
                 extra_plugin_roots=bundle.extra_plugin_roots,
                 include_project_memory=bundle.include_project_memory,
-                skill_registry=bundle.skill_registry,
             )
             bundle.engine.set_system_prompt(system_prompt)
             try:
@@ -1109,7 +1101,6 @@ async def handle_line(
                 extra_skill_dirs=bundle.extra_skill_dirs,
                 extra_plugin_roots=bundle.extra_plugin_roots,
                 include_project_memory=bundle.include_project_memory,
-                skill_registry=bundle.skill_registry,
             )
             bundle.engine.set_system_prompt(system_prompt)
             turns = result.continue_turns if result.continue_turns is not None else bundle.engine.max_turns
@@ -1144,7 +1135,6 @@ async def handle_line(
         extra_skill_dirs=bundle.extra_skill_dirs,
         extra_plugin_roots=bundle.extra_plugin_roots,
         include_project_memory=bundle.include_project_memory,
-        skill_registry=bundle.skill_registry,
     )
     bundle.engine.set_system_prompt(system_prompt)
     try:
@@ -1195,14 +1185,11 @@ async def handle_line_v2(
     settings on CommandContext).
     """
     if not bundle.external_api_client:
-        if bundle.resources is not None:
-            bundle.hook_executor.update_registry(
-                load_hook_registry_from_sources(bundle.current_settings(), bundle.resources.plugin_hooks)
-            )
-        else:
-            bundle.hook_executor.update_registry(
-                load_hook_registry(bundle.current_settings(), bundle.current_plugins())
-            )
+        if bundle.resources is None:
+            raise RuntimeError("RuntimeBundleV2 requires resources")
+        bundle.hook_executor.update_registry(
+            load_hook_registry_from_sources(bundle.current_settings(), bundle.resources.plugin_hooks)
+        )
 
     command_context = CommandContext(
         engine=bundle.engine,
