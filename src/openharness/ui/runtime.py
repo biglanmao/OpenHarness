@@ -1019,11 +1019,6 @@ async def handle_line(
     user_message: ConversationMessage | None = None,
 ) -> bool:
     """Handle one submitted line for either headless or TUI rendering."""
-    prompt_builder = (
-        build_runtime_system_prompt_v2
-        if bundle.resources is not None
-        else build_runtime_system_prompt
-    )
     if not bundle.external_api_client:
         if bundle.resources is not None:
             bundle.hook_executor.update_registry(
@@ -1048,16 +1043,10 @@ async def handle_line(
         extra_plugin_roots=bundle.extra_plugin_roots,
         memory_backend=bundle.memory_backend,
         include_project_memory=bundle.include_project_memory,
-        settings=bundle.current_settings(),
     )
-    if bundle.resources is not None:
-        parsed = None if user_message is not None else (
-            bundle.commands.lookup(line) or lookup_skill_slash_command_v2(line, command_context)
-        )
-    else:
-        parsed = None if user_message is not None else (
-            bundle.commands.lookup(line) or lookup_skill_slash_command(line, command_context)
-        )
+    parsed = None if user_message is not None else (
+        bundle.commands.lookup(line) or lookup_skill_slash_command(line, command_context)
+    )
     if parsed is not None:
         command, args = parsed
         result = await command.handler(
@@ -1079,7 +1068,7 @@ async def handle_line(
                 bundle.engine.set_model(result.submit_model)
             settings = bundle.current_settings()
             submit_prompt = result.submit_prompt
-            system_prompt = prompt_builder(
+            system_prompt = build_runtime_system_prompt(
                 settings,
                 cwd=bundle.cwd,
                 latest_user_prompt=submit_prompt,
@@ -1113,7 +1102,7 @@ async def handle_line(
             settings = bundle.current_settings()
             if bundle.enforce_max_turns:
                 bundle.engine.set_max_turns(settings.max_turns)
-            system_prompt = prompt_builder(
+            system_prompt = build_runtime_system_prompt(
                 settings,
                 cwd=bundle.cwd,
                 latest_user_prompt=_last_user_text(bundle.engine.messages),
@@ -1148,7 +1137,180 @@ async def handle_line(
     if bundle.enforce_max_turns:
         bundle.engine.set_max_turns(settings.max_turns)
     latest_user_prompt = line or (user_message.text if user_message is not None else "")
-    system_prompt = prompt_builder(
+    system_prompt = build_runtime_system_prompt(
+        settings,
+        cwd=bundle.cwd,
+        latest_user_prompt=latest_user_prompt,
+        extra_skill_dirs=bundle.extra_skill_dirs,
+        extra_plugin_roots=bundle.extra_plugin_roots,
+        include_project_memory=bundle.include_project_memory,
+        skill_registry=bundle.skill_registry,
+    )
+    bundle.engine.set_system_prompt(system_prompt)
+    try:
+        async for event in bundle.engine.submit_message(user_message or line):
+            await render_event(event)
+    except MaxTurnsExceeded as exc:
+        await print_system(f"Stopped after {exc.max_turns} turns (max_turns).")
+        pending = _format_pending_tool_results(bundle.engine.messages)
+        if pending:
+            await print_system(pending)
+        bundle.session_backend.save_snapshot(
+            cwd=bundle.cwd,
+            model=settings.model,
+            system_prompt=system_prompt,
+            messages=bundle.engine.messages,
+            usage=bundle.engine.total_usage,
+            session_id=bundle.session_id,
+            tool_metadata=bundle.engine.tool_metadata,
+        )
+        sync_app_state(bundle)
+        return True
+    bundle.session_backend.save_snapshot(
+        cwd=bundle.cwd,
+        model=settings.model,
+        system_prompt=system_prompt,
+        messages=bundle.engine.messages,
+        usage=bundle.engine.total_usage,
+        session_id=bundle.session_id,
+        tool_metadata=bundle.engine.tool_metadata,
+    )
+    sync_app_state(bundle)
+    return True
+
+
+async def handle_line_v2(
+    bundle: RuntimeBundle,
+    line: str,
+    *,
+    print_system: SystemPrinter,
+    render_event: StreamRenderer,
+    clear_output: ClearHandler,
+    user_message: ConversationMessage | None = None,
+) -> bool:
+    """v2-sync copy of :func:`handle_line` (migrate upstream changes here).
+
+    Intentional delta: always uses v2 resources/products (v2 skill lookup,
+    refresh_runtime_client_v2, build_runtime_system_prompt_v2, effective
+    settings on CommandContext).
+    """
+    if not bundle.external_api_client:
+        if bundle.resources is not None:
+            bundle.hook_executor.update_registry(
+                load_hook_registry_from_sources(bundle.current_settings(), bundle.resources.plugin_hooks)
+            )
+        else:
+            bundle.hook_executor.update_registry(
+                load_hook_registry(bundle.current_settings(), bundle.current_plugins())
+            )
+
+    command_context = CommandContext(
+        engine=bundle.engine,
+        hooks_summary=bundle.hook_summary(),
+        mcp_summary=bundle.mcp_summary(),
+        plugin_summary=bundle.plugin_summary(),
+        cwd=bundle.cwd,
+        tool_registry=bundle.tool_registry,
+        app_state=bundle.app_state,
+        session_backend=bundle.session_backend,
+        session_id=bundle.session_id,
+        extra_skill_dirs=bundle.extra_skill_dirs,
+        extra_plugin_roots=bundle.extra_plugin_roots,
+        memory_backend=bundle.memory_backend,
+        include_project_memory=bundle.include_project_memory,
+        settings=bundle.current_settings(),
+    )
+    parsed = None if user_message is not None else (
+        bundle.commands.lookup(line) or lookup_skill_slash_command_v2(line, command_context)
+    )
+    if parsed is not None:
+        command, args = parsed
+        result = await command.handler(
+            args,
+            command_context,
+        )
+        if result.resumed_session_id is not None:
+            bundle.session_id = result.resumed_session_id
+            bundle.engine.tool_metadata["session_id"] = result.resumed_session_id
+        if result.refresh_runtime:
+            refresh_runtime_client_v2(bundle)
+        await _render_command_result(result, print_system, clear_output, render_event)
+        if result.submit_prompt is not None:
+            original_model = bundle.engine.model
+            if result.submit_model:
+                bundle.engine.set_model(result.submit_model)
+            settings = bundle.current_settings()
+            submit_prompt = result.submit_prompt
+            system_prompt = build_runtime_system_prompt_v2(
+                settings,
+                cwd=bundle.cwd,
+                latest_user_prompt=submit_prompt,
+                extra_skill_dirs=bundle.extra_skill_dirs,
+                extra_plugin_roots=bundle.extra_plugin_roots,
+                include_project_memory=bundle.include_project_memory,
+                skill_registry=bundle.skill_registry,
+            )
+            bundle.engine.set_system_prompt(system_prompt)
+            try:
+                async for event in bundle.engine.submit_message(submit_prompt):
+                    await render_event(event)
+            except MaxTurnsExceeded as exc:
+                await print_system(f"Stopped after {exc.max_turns} turns (max_turns).")
+                pending = _format_pending_tool_results(bundle.engine.messages)
+                if pending:
+                    await print_system(pending)
+            finally:
+                if result.submit_model:
+                    bundle.engine.set_model(original_model)
+            bundle.session_backend.save_snapshot(
+                cwd=bundle.cwd,
+                model=bundle.engine.model,
+                system_prompt=system_prompt,
+                messages=bundle.engine.messages,
+                usage=bundle.engine.total_usage,
+                session_id=bundle.session_id,
+                tool_metadata=bundle.engine.tool_metadata,
+            )
+        if result.continue_pending:
+            settings = bundle.current_settings()
+            if bundle.enforce_max_turns:
+                bundle.engine.set_max_turns(settings.max_turns)
+            system_prompt = build_runtime_system_prompt_v2(
+                settings,
+                cwd=bundle.cwd,
+                latest_user_prompt=_last_user_text(bundle.engine.messages),
+                extra_skill_dirs=bundle.extra_skill_dirs,
+                extra_plugin_roots=bundle.extra_plugin_roots,
+                include_project_memory=bundle.include_project_memory,
+                skill_registry=bundle.skill_registry,
+            )
+            bundle.engine.set_system_prompt(system_prompt)
+            turns = result.continue_turns if result.continue_turns is not None else bundle.engine.max_turns
+            try:
+                async for event in bundle.engine.continue_pending(max_turns=turns):
+                    await render_event(event)
+            except MaxTurnsExceeded as exc:
+                await print_system(f"Stopped after {exc.max_turns} turns (max_turns).")
+                pending = _format_pending_tool_results(bundle.engine.messages)
+                if pending:
+                    await print_system(pending)
+            bundle.session_backend.save_snapshot(
+                cwd=bundle.cwd,
+                model=settings.model,
+                system_prompt=system_prompt,
+                messages=bundle.engine.messages,
+                usage=bundle.engine.total_usage,
+                session_id=bundle.session_id,
+                tool_metadata=bundle.engine.tool_metadata,
+            )
+        sync_app_state(bundle)
+        return not result.should_exit
+
+    settings = bundle.current_settings()
+    if bundle.enforce_max_turns:
+        bundle.engine.set_max_turns(settings.max_turns)
+    latest_user_prompt = line or (user_message.text if user_message is not None else "")
+    system_prompt = build_runtime_system_prompt_v2(
         settings,
         cwd=bundle.cwd,
         latest_user_prompt=latest_user_prompt,
@@ -1224,3 +1386,4 @@ async def _render_command_result(
 
 if v2_enabled():  # noqa: E402
     build_runtime = build_runtime_v2  # noqa: F811
+    handle_line = handle_line_v2  # noqa: F811
