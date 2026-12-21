@@ -21,7 +21,6 @@ from openharness.commands import (
     assemble_command_registry,
     create_default_command_registry,
     lookup_skill_slash_command,
-    lookup_skill_slash_command_v2,
 )
 from openharness.config import get_config_file_path, load_settings
 from openharness.config.cli_options import resolve_effective_settings
@@ -1207,7 +1206,7 @@ async def handle_line_v2(
         settings=bundle.current_settings(),
     )
     parsed = None if user_message is not None else (
-        bundle.commands.lookup(line) or lookup_skill_slash_command_v2(line, command_context)
+        bundle.commands.lookup(line) or lookup_skill_slash_command(line, command_context)
     )
     if parsed is not None:
         command, args = parsed

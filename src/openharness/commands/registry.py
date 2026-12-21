@@ -5106,6 +5106,7 @@ def _resolve_memory_candidate(memory_dir: Path, candidate: str) -> tuple[Path | 
 _RESOURCE_V2_ENABLED = v2_enabled()
 
 if _RESOURCE_V2_ENABLED:
+    lookup_skill_slash_command = lookup_skill_slash_command_v2
     _RELOAD_PLUGINS_HANDLER = _reload_plugins_handler_v2
     _PLUGIN_HANDLER = _plugin_handler_v2
 
