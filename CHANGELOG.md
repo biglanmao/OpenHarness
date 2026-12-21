@@ -13,6 +13,7 @@ The format is based on Keep a Changelog, and this project currently tracks chang
 
 - Hooks now support a `priority` field (default `0`). Within an event, hooks run highest-priority first, and hooks sharing a priority keep their registration order. This lets users order, for example, a security-check hook ahead of a logging hook regardless of where each is declared in settings or contributed by plugins.
 - `edit_file` and `write_file` in the React TUI now preview a unified diff before applying file changes, let users approve once or for the rest of the session, and skip the extra prompt automatically in `full_auto` mode.
+- Added a unified v2 command/skill/resource loading layer behind `OPENHARNESS_RESOURCE_V2`: three-layer load/build/assemble entries for commands, skills, agents, hooks, tools, and MCP configs, `RuntimeResources` product assembly with an extensible resource-kind registry, provenance tagging, cached skill registry lookup, and legacy rollback via `legacy_resource_loader`.
 
 ### Fixed
 
@@ -50,6 +51,9 @@ The format is based on Keep a Changelog, and this project currently tracks chang
 - Codex subscription requests now pass reasoning effort separately, enabling `gpt-5.5` with `xhigh` effort instead of treating `gpt-5.5 xhigh` as an unsupported model name.
 - Telegram channel now delivers replies again under `ohmo init --no-interactive` and other configs that do not write a `reply_to_message` field. `TelegramConfig` declares `reply_to_message: bool = True` so the attribute access in `TelegramChannel.send` no longer raises `AttributeError` and outbound progress/tool-hint/final messages are sent as expected. See issue #243.
 - Interrupting a tool-driven turn after a tool finishes now preserves its result, so `/continue` resumes the pending model turn instead of losing that result.
+- CLI options (`--settings`, `--bare`, `--mcp-config`, `--allowed-tools`, `--disallowed-tools`, `--verbose`, `--name`, `--append-system-prompt`) now flow through unified effective settings into v2 preview/runtime. `CommandContext` carries the effective settings, and `/context` plus v2 prompt-rebuilding handlers align with the engine system prompt.
+- v2 runtime now adapts `RuntimeBundleV2.current_plugins()` to `LoadedPlugin` with plugin tool provenance, and v2 prompt assembly uses its own `prompts/context_v2.py` copy of `build_runtime_system_prompt` (where `--bare` skips project auto-discovery) while leaving the legacy path untouched.
+- Fixed v2 dry-run command assembly (`skill_registry`), `mcp list-v2` pydantic config handling, and `RuntimeResources.register_resource` product list synchronization.
 
 ## [0.1.9] - 2026-05-07
 
