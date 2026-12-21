@@ -83,3 +83,15 @@ def test_skill_prompt_shows_concrete_tool_invocation(tmp_path, monkeypatch):
     assert 'skill(name="search-guide")' in section
     assert "Use `skill` as the tool name" in section
     assert "User-invocable skills" in section
+
+
+def test_coordinator_runtime_prompt_v2_includes_custom_system_prompt(monkeypatch, tmp_path):
+    from openharness.config.settings import Settings
+    from openharness.prompts.context import build_runtime_system_prompt_v2
+
+    monkeypatch.setenv("CLAUDE_CODE_COORDINATOR_MODE", "1")
+    settings = Settings(system_prompt="SOUL_SENTINEL", memory={"enabled": False})
+
+    prompt = build_runtime_system_prompt_v2(settings, cwd=tmp_path)
+    assert "SOUL_SENTINEL" in prompt
+    assert "You are a **coordinator**" in prompt

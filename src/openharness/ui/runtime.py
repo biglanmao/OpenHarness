@@ -43,7 +43,7 @@ from openharness.permissions import PermissionChecker
 from openharness.plugins import load_plugins
 from openharness.plugins.types import LoadedPlugin
 from openharness.prompts import build_runtime_system_prompt
-from openharness.prompts.context_v2 import build_runtime_system_prompt_v2
+from openharness.prompts.context import build_runtime_system_prompt_v2
 from openharness.skills.loader import assemble_skill_registry
 from openharness.skills.registry import SkillRegistry
 from openharness.state import AppState, AppStateStore

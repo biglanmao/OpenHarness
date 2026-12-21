@@ -18,8 +18,7 @@ from openharness.coordinator.coordinator_mode import (
     format_task_notification,
 )
 from openharness.engine.query import MaxTurnsExceeded
-from openharness.prompts.context import build_runtime_system_prompt
-from openharness.prompts.context_v2 import build_runtime_system_prompt_v2
+from openharness.prompts.context import build_runtime_system_prompt, build_runtime_system_prompt_v2
 
 _ORIGINAL_PROMPT_BUILDER = build_runtime_system_prompt
 from openharness.tasks.manager import get_task_manager

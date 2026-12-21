@@ -637,7 +637,7 @@ def _build_dry_run_preview_v2(
     from openharness.api.provider import auth_status, detect_provider
     from openharness.commands import assemble_command_registry
     from openharness.config import get_config_file_path, load_settings
-    from openharness.prompts.context_v2 import build_runtime_system_prompt_v2
+    from openharness.prompts.context import build_runtime_system_prompt_v2
     from openharness.skills.loader import assemble_skill_registry
     from openharness.tools import create_default_tool_registry
     from openharness.ui.runtime import (

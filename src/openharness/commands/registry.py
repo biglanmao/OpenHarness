@@ -66,7 +66,7 @@ from openharness.output_styles import load_output_styles
 from openharness.permissions import PermissionChecker, PermissionMode
 from openharness.plugins import load_plugins
 from openharness.prompts import build_runtime_system_prompt
-from openharness.prompts.context_v2 import build_runtime_system_prompt_v2
+from openharness.prompts.context import build_runtime_system_prompt_v2
 from openharness.plugins.installer import install_plugin_from_path, uninstall_plugin
 from openharness.services import (
     build_post_compact_messages,
