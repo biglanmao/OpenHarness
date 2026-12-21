@@ -43,7 +43,6 @@ from openharness.permissions import PermissionChecker
 from openharness.plugins import load_plugins
 from openharness.plugins.types import LoadedPlugin
 from openharness.prompts import build_runtime_system_prompt
-from openharness.prompts.context import build_runtime_system_prompt_v2
 from openharness.skills.loader import assemble_skill_registry
 from openharness.skills.registry import SkillRegistry
 from openharness.state import AppState, AppStateStore
@@ -724,7 +723,7 @@ async def build_runtime_v2(
         ),
     )
     engine_max_turns = settings.max_turns if (enforce_max_turns or max_turns is not None) else None
-    system_prompt_text = build_runtime_system_prompt_v2(
+    system_prompt_text = build_runtime_system_prompt(
         settings,
         cwd=cwd,
         latest_user_prompt=prompt,
@@ -997,7 +996,7 @@ def refresh_runtime_client_v2(bundle: RuntimeBundle) -> None:
     bundle.engine.set_model(settings.model)
     bundle.engine.set_effort(settings.effort)
     bundle.engine.set_permission_checker(PermissionChecker(settings.permission))
-    system_prompt = build_runtime_system_prompt_v2(
+    system_prompt = build_runtime_system_prompt(
         settings,
         cwd=bundle.cwd,
         latest_user_prompt=_last_user_text(bundle.engine.messages),
@@ -1181,7 +1180,7 @@ async def handle_line_v2(
     """v2-sync copy of :func:`handle_line` (migrate upstream changes here).
 
     Intentional delta: always uses v2 resources/products (v2 skill lookup,
-    refresh_runtime_client_v2, build_runtime_system_prompt_v2, effective
+    refresh_runtime_client_v2, build_runtime_system_prompt, effective
     settings on CommandContext).
     """
     if not bundle.external_api_client:
@@ -1228,7 +1227,7 @@ async def handle_line_v2(
                 bundle.engine.set_model(result.submit_model)
             settings = bundle.current_settings()
             submit_prompt = result.submit_prompt
-            system_prompt = build_runtime_system_prompt_v2(
+            system_prompt = build_runtime_system_prompt(
                 settings,
                 cwd=bundle.cwd,
                 latest_user_prompt=submit_prompt,
@@ -1262,7 +1261,7 @@ async def handle_line_v2(
             settings = bundle.current_settings()
             if bundle.enforce_max_turns:
                 bundle.engine.set_max_turns(settings.max_turns)
-            system_prompt = build_runtime_system_prompt_v2(
+            system_prompt = build_runtime_system_prompt(
                 settings,
                 cwd=bundle.cwd,
                 latest_user_prompt=_last_user_text(bundle.engine.messages),
@@ -1297,7 +1296,7 @@ async def handle_line_v2(
     if bundle.enforce_max_turns:
         bundle.engine.set_max_turns(settings.max_turns)
     latest_user_prompt = line or (user_message.text if user_message is not None else "")
-    system_prompt = build_runtime_system_prompt_v2(
+    system_prompt = build_runtime_system_prompt(
         settings,
         cwd=bundle.cwd,
         latest_user_prompt=latest_user_prompt,

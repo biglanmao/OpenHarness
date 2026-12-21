@@ -66,7 +66,6 @@ from openharness.output_styles import load_output_styles
 from openharness.permissions import PermissionChecker, PermissionMode
 from openharness.plugins import load_plugins
 from openharness.prompts import build_runtime_system_prompt
-from openharness.prompts.context import build_runtime_system_prompt_v2
 from openharness.plugins.installer import install_plugin_from_path, uninstall_plugin
 from openharness.services import (
     build_post_compact_messages,
@@ -657,7 +656,7 @@ def _register_builtin_commands_v2(
     async def _context_handler_v2(_: str, context: CommandContext) -> CommandResult:
         settings = _effective_settings_for_context(context)
         skill_registry = _v2_skill_registry_for_context(context)
-        prompt = build_runtime_system_prompt_v2(
+        prompt = build_runtime_system_prompt(
             settings,
             cwd=context.cwd,
             extra_skill_dirs=context.extra_skill_dirs,
@@ -1065,7 +1064,7 @@ def _register_builtin_commands_v2(
             snapshot_path = context.session_backend.save_snapshot(
                 cwd=context.cwd,
                 model=context.app_state.get().model if context.app_state is not None else effective_settings.model,
-                system_prompt=build_runtime_system_prompt_v2(
+                system_prompt=build_runtime_system_prompt(
                     effective_settings,
                     cwd=context.cwd,
                     extra_skill_dirs=context.extra_skill_dirs,
@@ -1412,7 +1411,7 @@ def _register_builtin_commands_v2(
         effective_settings = effective_settings.model_copy(update={"effort": value})
         context.engine.set_effort(value)
         context.engine.set_system_prompt(
-            build_runtime_system_prompt_v2(
+            build_runtime_system_prompt(
                 effective_settings,
                 cwd=context.cwd,
                 extra_skill_dirs=context.extra_skill_dirs,
@@ -1440,7 +1439,7 @@ def _register_builtin_commands_v2(
         save_settings(settings)
         effective_settings = effective_settings.model_copy(update={"passes": passes})
         context.engine.set_system_prompt(
-            build_runtime_system_prompt_v2(
+            build_runtime_system_prompt(
                 effective_settings,
                 cwd=context.cwd,
                 extra_skill_dirs=context.extra_skill_dirs,

@@ -18,9 +18,7 @@ from openharness.coordinator.coordinator_mode import (
     format_task_notification,
 )
 from openharness.engine.query import MaxTurnsExceeded
-from openharness.prompts.context import build_runtime_system_prompt, build_runtime_system_prompt_v2
-
-_ORIGINAL_PROMPT_BUILDER = build_runtime_system_prompt
+from openharness.prompts.context import build_runtime_system_prompt
 from openharness.tasks.manager import get_task_manager
 
 
@@ -176,12 +174,7 @@ async def submit_follow_up_v2(
     settings = bundle.current_settings()
     if bundle.enforce_max_turns:
         bundle.engine.set_max_turns(settings.max_turns)
-    prompt_builder = (
-        build_runtime_system_prompt
-        if build_runtime_system_prompt is not _ORIGINAL_PROMPT_BUILDER
-        else build_runtime_system_prompt_v2
-    )
-    system_prompt = prompt_builder(
+    system_prompt = build_runtime_system_prompt(
         settings,
         cwd=bundle.cwd,
         latest_user_prompt=prompt_seed,
